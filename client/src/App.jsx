@@ -31,13 +31,14 @@ import WritingTaskModule from "./practice/Writing.jsx";
 import { Badge, Page } from "./components/common.jsx";
 import { Button, ButtonLink, IconButton } from "./components/Button.jsx";
 import { activeStudentView, endStudentView, enterStudentViewFromUrl, updateStudentViewProfile } from "./studentView.js";
+import { adoptSameAccountSession, answerOtherTabs, clearSession, otherTabsUse, saveSession, tabSession, updateSessionUser } from "./session.js";
 import Footer from "./components/Footer.jsx";
 import Landing from "./landing/Landing.jsx";
 import { ToastProvider, useToast } from "./components/toast.jsx";
 import { RouteErrorBoundary } from "./components/ErrorBoundary.jsx";
 import { SEARCH_MAX_LENGTH } from "./practice/answerLimits.js";
 import { PRACTICE_SECTIONS, SECTION_LABELS, supportedTasksFor } from "./practiceTaskRegistry.js";
-import { safeLocal, safeSession } from "./safeStorage.js";
+import { safeLocal } from "./safeStorage.js";
 import { CurrentUserContext, lockReason, activeSectionsByExpiry } from "./access.js";
 
 const SECTION_ICONS = { speaking: Mic, writing: PenLine, reading: BookOpen, listening: Headphones };
@@ -83,27 +84,27 @@ function useAuth() {
     // stored sign-in is left exactly as it is.
     const view = enterStudentViewFromUrl() || activeStudentView();
     if (view) return { ...view.student, viewOnly: true };
-    try { return JSON.parse(safeLocal.getItem("pte_user") || "null"); } catch { return null; }
+    // Each tab keeps its own sign-in (session.js): a student here and an admin in another tab.
+    return tabSession()?.user || null;
   });
   const save = (data) => {
-    safeLocal.setItem("pte_token", data.token);
-    safeLocal.setItem("pte_user", JSON.stringify(data.user));
+    saveSession(data.token, data.user);
     setUser(data.user);
   };
-  // Replaces the stored user after a self-service change (currently the target score). Writes the
-  // same localStorage key sign-in does, so a reload keeps the new value.
+  // Replaces the stored user after a self-service change (currently the target score). Written to
+  // this tab's sign-in, so a reload keeps the new value.
   const updateUser = (next) => {
     if (user?.viewOnly) {
       updateStudentViewProfile(next);
       setUser({ ...next, viewOnly: true });
       return;
     }
-    safeLocal.setItem("pte_user", JSON.stringify(next));
+    updateSessionUser(next);
     setUser(next);
   };
   // Signing out also leaves the current URL. Otherwise the sign-in sheet opens on top of the
   // previous account's page, and the next account lands there first — a student signing in where
-  // an admin signed out from /admin would hit the admin gate and be told "Access denied".
+  // an admin signed out from /admin would land on the admin gate first.
   const navigate = useNavigate();
   const logout = async () => {
     // Leaving a student view is not a sign-out: it ends the view and returns to the admin panel.
@@ -112,13 +113,37 @@ function useAuth() {
     if (user?.viewOnly) {
       await endStudentViewSession();
       endStudentView();
-      window.location.assign("/admin");
+      // "/" leads the admin to the admin panel; see leaveStudentView in api.js for why not "/admin".
+      window.location.assign("/");
       return;
     }
-    api.auth.logout();
-    safeLocal.removeItem("pte_token"); safeLocal.removeItem("pte_user"); setUser(null);
+    // A new tab starts on the same session as the tab that signed in. If another open tab is still
+    // using this one, only this tab signs out; ending the session on the server would sign that tab
+    // out too. Otherwise the session is ended there as well. The request reads this tab's token as
+    // it is sent, before the sign-in is cleared below.
+    const shared = await otherTabsUse(tabSession()?.token);
+    if (!shared) api.auth.logout();
+    clearSession({ keepBrowser: shared }); setUser(null);
     navigate("/", { replace: true });
   };
+  // Lets other tabs ask whether this tab is using their session (see logout above).
+  useEffect(() => { answerOtherTabs(); }, []);
+
+  // Another tab signing in as a different account, or signing out, does not change this tab: each
+  // tab keeps its own sign-in. The one thing taken from another tab is this same account signing in
+  // again there — the server keeps one session per account, so that ended this tab's session, and
+  // this tab carries on with the new one (and any newer profile details) instead of being signed out.
+  useEffect(() => {
+    if (!user || user.viewOnly) return undefined;
+    function onStorage(event) {
+      if (event.key !== null && event.key !== "pte_token" && event.key !== "pte_user") return;
+      const adopted = adoptSameAccountSession();
+      if (adopted) setUser(adopted);
+    }
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [user]);
+
   useEffect(() => {
     // A viewed student's subscription running out ends nothing here; the admin is not signed out.
     if (!user || user.viewOnly || user.role === "admin" || !user.subscriptionEndDate) return;
@@ -443,13 +468,11 @@ function Layout({ user, logout, children, theme, toggleTheme }) {
 // Users/Questions/Test Sessions tabs inside it are React state, not separate routes, so there is
 // nothing nested left to separately guard). The role checked here is req.user.role as returned by
 // the server at login/refresh — never anything derived client-side. A non-admin is never shown
-// the Admin component itself, not even for a frame; they're redirected immediately, with a
-// one-time notice (read by Dashboard) so the redirect is visible, not silent.
+// the Admin component itself, not even for a frame; they're sent to their dashboard, with no
+// message — for them the admin page simply is not there. The server refuses every admin request
+// from a non-admin regardless.
 function AdminRoute({ user, children }) {
-  if (user.role !== "admin") {
-    safeSession.setItem("pte_access_denied_notice", "Access denied — this account does not have admin permissions.");
-    return <Navigate to="/dashboard" replace/>;
-  }
+  if (user.role !== "admin") return <Navigate to="/dashboard" replace/>;
   return children;
 }
 

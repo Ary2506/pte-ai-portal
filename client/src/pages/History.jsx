@@ -4,7 +4,7 @@ import { Share2 } from "lucide-react";
 import { Badge, ConfirmDialog, Empty, Page, Pager } from "../components/common.jsx";
 import { Button } from "../components/Button.jsx";
 import ShareAnswerDialog from "../components/ShareAnswerDialog.jsx";
-import { ReadAloudRecordingHistory } from "../practice/MyRecordings.jsx";
+import { SpeakingRecordingHistory } from "../practice/MyRecordings.jsx";
 import { useToast } from "../components/toast.jsx";
 import { ObjectiveResult, Result } from "../PracticeObjective.jsx";
 import { api } from "../api.js";
@@ -155,13 +155,17 @@ export default function History() {
   }
 
   function shareCell(r) {
-    if (!canShare(r)) return <span className="muted">—</span>;
+    // A recording past retention can no longer be shared, but a link made before it expired keeps
+    // its own copy and can still be stopped.
+    if (!canShare(r) && !r.share) return <span className="muted">—</span>;
     return (
       <span className="history-share">
-        <Button variant="ghost" size="sm" icon={<Share2/>} onClick={() => setSharing(r)}
-          aria-label={`Share your answer to ${r.question?.title || taskLabel(r.type)}`}>
-          {r.share ? "Share again" : "Share"}
-        </Button>
+        {canShare(r) && (
+          <Button variant="ghost" size="sm" icon={<Share2/>} onClick={() => setSharing(r)}
+            aria-label={`Share your answer to ${r.question?.title || taskLabel(r.type)}`}>
+            Share
+          </Button>
+        )}
         {r.share && (
           <button type="button" className="history-share__stop" onClick={() => setUnsharing(r)}
             title={`Shared until ${new Date(r.share.expiresAt).toLocaleDateString()}`}>
@@ -348,9 +352,9 @@ export default function History() {
         onPrevious={() => setPage(page - 1)}
         onNext={() => setPage(page + 1)}
       />
-      {/* Every Read Aloud recording with its player and Share; the question page shows the latest 5. */}
+      {/* Every Speaking recording with its player and Share; each question page shows its latest 5. */}
       <div style={{ marginTop: 30 }}>
-        <ReadAloudRecordingHistory />
+        <SpeakingRecordingHistory />
       </div>
       {sharing && <ShareAnswerDialog submission={sharing} onShared={onShared} onClose={() => setSharing(null)} />}
       <ConfirmDialog
