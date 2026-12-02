@@ -16,6 +16,7 @@ import submissionRoutes from "./routes/submissions.js";
 import { ownerShareRoutes, publicShareRoutes } from "./routes/shareLinks.js";
 import studentViewRoutes from "./routes/studentView.js";
 import testSessionRoutes from "./routes/testSessions.js";
+import pteCoreMockRoutes from "./routes/pteCoreMock.js";
 import dashboardRoutes from "./routes/dashboard.js";
 
 export const app = express();
@@ -116,6 +117,8 @@ app.use("/api/public/shared-answers", publicShareRoutes);
 // Ending an admin's read-only Student View (see routes/studentView.js).
 app.use("/api/student-view", studentViewRoutes);
 app.use("/api/test-sessions", testSessionRoutes);
+// PTE Core Mock Test (replaces the original mock's student entry point; see routes/pteCoreMock.js).
+app.use("/api/pte-core-mock", pteCoreMockRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 
 app.use((err, req, res, next) => {

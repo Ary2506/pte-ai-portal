@@ -41,6 +41,16 @@ export function countCharacters(text) {
   return (text || "").replace(/\s/g, "").length;
 }
 
+/**
+ * Words in a typed answer — the same rule Email Writing's counter uses (Writing.jsx's countWords):
+ * runs of spaces, tabs and line breaks separate words and are never counted themselves, and an
+ * empty or whitespace-only answer is 0. Used by Write From Dictation's live word counter.
+ */
+export function countWords(text) {
+  const value = String(text || "");
+  return value.trim() ? value.trim().split(/\s+/).length : 0;
+}
+
 /** Where a length sits relative to the limit, for the counter's tone. */
 export function lengthState(length, max = ANSWER_MAX_LENGTH) {
   if (length > max) return "over";

@@ -27,6 +27,21 @@ const DEFAULT_SPEAKING_DURATION_LIMIT = 40;
 // touching a record button. Every other speaking task keeps the manual Start/Stop controls.
 const AUTO_RECORD_TYPES = new Set(["repeat-sentence"]);
 
+// Practice only. A preparation countdown that starts on its own when the question opens; when it
+// reaches zero the recording starts automatically and runs for its own, separate answer time.
+// The student can still press Start Recording to end preparation early. At the end of the answer
+// time the recording stops exactly as before (the student then reviews and submits it).
+// Not applied in a mock test (testSessionId), whose timing is left exactly as it was.
+const PREP_TIMED_TASKS = {
+  "read-aloud": { prepSeconds: 30, answerSeconds: 30 },
+  "describe-image": { prepSeconds: 30, answerSeconds: 30 }
+};
+
+// Practice only. Tasks whose recording (and so its existing response timer) starts by itself the
+// moment the question audio finishes playing. Unlike AUTO_RECORD_TYPES the Start/Stop controls stay
+// and nothing is submitted automatically — only the start is automatic.
+const RECORD_AFTER_AUDIO_TYPES = new Set(["respond-to-situation"]);
+
 // How long to wait for a microphone that reports itself muted to start delivering audio. Covers a
 // Bluetooth profile switch, which is the slowest case, with room to spare.
 const MIC_WAKE_TIMEOUT_MS = 2000;
@@ -194,14 +209,31 @@ export default function Speaking({
   // any late speech-recognition result) fired by that stop() don't repopulate blob/transcript
   // right after the reset just cleared them.
   const resettingRef = useRef(false);
-  const limit =
-    SPEAKING_DURATION_LIMITS[question?.type] || DEFAULT_SPEAKING_DURATION_LIMIT;
+  const prepTiming = !testSessionId ? PREP_TIMED_TASKS[question?.type] || null : null;
+  // Preparation seconds left, or null when no preparation countdown is running. Starts at the full
+  // preparation time, so the very first paint already shows the countdown rather than flashing the
+  // answer limit for a frame before the countdown effect below runs.
+  const [prepRemaining, setPrepRemaining] = useState(() =>
+    prepTiming && question?._id ? prepTiming.prepSeconds : null);
+  // Bumped by Re-do so a fresh preparation countdown begins for the new attempt.
+  const [prepCycle, setPrepCycle] = useState(0);
+  const prepTimerRef = useRef(null);
+  // The latest start(), so the countdown's interval never calls a stale render's copy.
+  const startRef = useRef(null);
+  // Set by the question audio ending, so start() gives an earphone a moment to switch from
+  // speaker to microphone — the same settle Repeat Sentence's automatic start already uses.
+  const settleBeforeStartRef = useRef(false);
+  const limit = prepTiming
+    ? prepTiming.answerSeconds
+    : SPEAKING_DURATION_LIMITS[question?.type] || DEFAULT_SPEAKING_DURATION_LIMIT;
   // Repeat Sentence (see AUTO_RECORD_TYPES) drives itself: the prompt audio ending arms the
   // recorder, and the take is submitted either when the limit runs out or when the student says
   // they are done — so it shows no Start/Stop Recording button at all. Conditional on the clip
   // actually being there: without one there is nothing to end, and dropping the record button
   // would leave a question with missing audio impossible to answer at all.
   const autoFlow = AUTO_RECORD_TYPES.has(question?.type) && Boolean(question?.audioUrl);
+  // Respond to a Situation in practice: the question audio ending starts the recording.
+  const recordAfterAudio = !testSessionId && RECORD_AFTER_AUDIO_TYPES.has(question?.type) && Boolean(question?.audioUrl);
   // Set once the prompt audio has armed the recorder, so replaying the audio (its controls stay
   // available) cannot start a second take over the top of the one already recorded. Cleared on
   // Re-do, and on a failed start, so the student can always get another attempt.
@@ -298,6 +330,9 @@ export default function Speaking({
 
   function start() {
     const token = (startTokenRef.current += 1);
+    // Read once, here, so a manual press later never inherits a pause meant for the audio ending.
+    const settleFirst = autoFlow || settleBeforeStartRef.current;
+    settleBeforeStartRef.current = false;
     setResult(null);
     setBlob(null);
     setTranscript("");
@@ -327,7 +362,7 @@ export default function Speaking({
         setMicName(track?.label || "");
         // The device handover. See waitForLiveMicTrack: a headset's microphone is not ready the
         // instant getUserMedia resolves, and recording into that gap is silence.
-        if (autoFlow) await new Promise((resolve) => setTimeout(resolve, AUTO_RECORD_SETTLE_MS));
+        if (settleFirst) await new Promise((resolve) => setTimeout(resolve, AUTO_RECORD_SETTLE_MS));
         await waitForLiveMicTrack(track);
         // Gone, reset, or already recording via another path while we waited: release and stop.
         if (!aliveRef.current || token !== startTokenRef.current || recorder.current) {
@@ -438,12 +473,57 @@ export default function Speaking({
       });
   }
 
-  // The prompt audio finishing is the only thing that starts an auto-flow recording. Guarded on
-  // every state that means an attempt already happened, so a replay of the audio is just a replay.
+  // Always the current render's start(), for the preparation countdown below.
+  startRef.current = start;
+
+  // Ends a preparation countdown, if one is running. Safe to call at any time.
+  function endPreparation() {
+    clearInterval(prepTimerRef.current);
+    prepTimerRef.current = null;
+    setPrepRemaining(null);
+  }
+
+  // Read Aloud / Describe Image practice: the preparation countdown. Started once per question
+  // (and again after Re-do), counted against a deadline so a throttled background tab cannot make
+  // it drift, and cleared on unmount — so moving to another question, or React's development
+  // double-run of effects, can never leave a countdown behind or start recording twice. At zero it
+  // clears itself BEFORE starting the recording, so the start happens exactly once.
+  useEffect(() => {
+    if (!prepTiming || !question?._id) return undefined;
+    const deadline = Date.now() + prepTiming.prepSeconds * 1000;
+    setPrepRemaining(prepTiming.prepSeconds);
+    const id = setInterval(() => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      if (left > 0) { setPrepRemaining(left); return; }
+      clearInterval(id);
+      if (prepTimerRef.current === id) prepTimerRef.current = null;
+      setPrepRemaining(null);
+      if (aliveRef.current) startRef.current?.();
+    }, 250);
+    prepTimerRef.current = id;
+    return () => {
+      clearInterval(id);
+      if (prepTimerRef.current === id) prepTimerRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per question and per Re-do
+  }, [question?._id, prepTiming?.prepSeconds, prepCycle]);
+
+  // Start Recording pressed while preparing: preparation ends now and recording starts.
+  function startClicked() {
+    endPreparation();
+    start();
+  }
+
+  // The prompt audio finishing is the only thing that starts an auto-flow recording (Repeat
+  // Sentence), and — in practice — a Respond to a Situation recording. Fires on the audio's natural
+  // end only: pausing, resuming or seeking never ends it. Guarded on every state that means an
+  // attempt already happened or is under way, so replaying the audio is just a replay and the
+  // recording (with its timer) starts at most once per attempt.
   function promptAudioEnded() {
-    if (!autoFlow || autoStartedRef.current) return;
+    if ((!autoFlow && !recordAfterAudio) || autoStartedRef.current) return;
     if (recording || blob || busy || result) return;
     autoStartedRef.current = true;
+    settleBeforeStartRef.current = true;
     start();
   }
 
@@ -526,6 +606,10 @@ export default function Speaking({
     autoSubmitRef.current = false;
     // Abandons any start attempt still waiting on a microphone (see startTokenRef).
     startTokenRef.current += 1;
+    // A fresh attempt gets a fresh preparation countdown (Read Aloud / Describe Image practice).
+    settleBeforeStartRef.current = false;
+    endPreparation();
+    if (prepTiming) setPrepCycle((cycle) => cycle + 1);
     clearInterval(timer.current);
     timer.current = null;
     if (recorder.current) {
@@ -577,7 +661,15 @@ export default function Speaking({
     }
   }
 
-  const durationLabel = recording
+  const preparing = prepRemaining !== null && !recording && !blob && !result;
+  // Read Aloud / Describe Image practice show two separate countdowns in two places: preparation
+  // at the top beside the question, answer time in the recording section below (answerLabel).
+  // Every other task keeps its existing single elapsed / limit display at the top.
+  const answerRemaining = Math.max(0, limit - seconds);
+  const answerLabel = `Answer time ${formatMMSS((recording || blob || result ? answerRemaining : limit) * 1000)}`;
+  const durationLabel = prepTiming
+    ? `Preparation ${formatMMSS((preparing ? prepRemaining : 0) * 1000)}`
+    : recording
     ? `${formatMMSS(seconds * 1000)} / ${formatMMSS(limit * 1000)}`
     : `Limit ${formatMMSS(limit * 1000)}`;
 
@@ -592,6 +684,13 @@ export default function Speaking({
     stateNote = `${stateNote} Recording starts on its own as soon as the audio has finished playing — there is no button to press.`;
   } else if (autoFlow && recordState === "recording") {
     stateNote = `Repeat the sentence now. Your answer is submitted automatically after ${limit} seconds, or press Submit as soon as you have finished.`;
+  } else if (preparing) {
+    // Keeps the standard READY wording (the transcript-only disclosure included) and adds the timing.
+    stateNote = `${stateNote} Preparation time: recording starts automatically in ${prepRemaining} second${prepRemaining === 1 ? "" : "s"}, and you will then have ${limit} seconds to answer. Press Start Recording to begin now.`;
+  } else if (prepTiming && recordState === "recording") {
+    stateNote = `Answer now. Recording stops automatically after ${limit} seconds, or press Stop Recording when you have finished.`;
+  } else if (recordAfterAudio && recordState === "ready") {
+    stateNote = `${stateNote} Recording starts on its own as soon as the question audio has finished playing.`;
   }
   return (
     <div className="task-layout">
@@ -603,10 +702,13 @@ export default function Speaking({
           <span className="chip">Speaking</span>
           <span
             className={
-              seconds >= limit
+              prepTiming
+                ? (preparing && prepRemaining <= 5 ? "speaking-duration-cap low" : "speaking-duration-cap")
+                : seconds >= limit
                 ? "speaking-duration-cap low"
                 : "speaking-duration-cap"
             }
+            role={preparing ? "timer" : undefined}
           >
             <Clock3 size={15} /> {durationLabel}
           </span>
@@ -654,7 +756,7 @@ export default function Speaking({
             className="audio"
             controls
             src={mediaUrl(question.audioUrl)}
-            onEnded={autoFlow ? promptAudioEnded : undefined}
+            onEnded={autoFlow || recordAfterAudio ? promptAudioEnded : undefined}
           />
         )}
         {question?.type === "repeat-sentence" && !testSessionId && question?._id && (
@@ -684,6 +786,16 @@ export default function Speaking({
         <div className={`record-box is-${recordState}`} data-state={recordState}>
           <div className="record-box__status">
             <span className="stat-label">{RECORD_STATES[recordState].label}</span>
+            {/* Read Aloud / Describe Image practice: the answer timer, beside the recording it
+                times — separate from the preparation timer at the top. */}
+            {prepTiming && (
+              <span
+                className={recording && answerRemaining <= 5 ? "speaking-duration-cap record-box__answer-timer low" : "speaking-duration-cap record-box__answer-timer"}
+                role={recording ? "timer" : undefined}
+              >
+                <Clock3 size={15} /> {answerLabel}
+              </span>
+            )}
           </div>
 
           {recordState === "recording" ? (
@@ -758,7 +870,7 @@ export default function Speaking({
                 variant={blob && !recording ? "secondary" : "primary"}
                 className={recording ? "btn--record is-recording" : "btn--record"}
                 icon={recording ? <Square/> : <Mic/>}
-                onClick={recording ? stop : start}
+                onClick={recording ? stop : startClicked}
                 disabled={busy}
               >
                 {recording ? "Stop Recording" : "Start Recording"}

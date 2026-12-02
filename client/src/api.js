@@ -270,5 +270,14 @@ export const api = {
     complete: (id) => request(`/test-sessions/${id}/complete`, { method: "POST" }),
     list: () => request("/test-sessions"),
     details: (id) => request(`/test-sessions/${id}/details`)
+  },
+  // PTE Core Mock Test (server/src/routes/pteCoreMock.js). Answers still go through submit() above.
+  pteCoreMock: {
+    plan: () => request("/pte-core-mock/plan"),
+    // Mock Test 1-5: each is a fixed paper, so re-attempting the same number gives the same questions.
+    start: (mockNumber) => request("/pte-core-mock", { method: "POST", body: JSON.stringify({ mockNumber }) }),
+    active: () => request("/pte-core-mock/active"),
+    complete: (id) => request(`/pte-core-mock/${id}/complete`, { method: "POST" }),
+    result: (id) => request(`/pte-core-mock/${id}/result`)
   }
 };

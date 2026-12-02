@@ -4,7 +4,7 @@ import { api } from "./api.js";
 import { useToast } from "./components/toast.jsx";
 import { Button, IconButton } from "./components/Button.jsx";
 import TaskTips, { AI_SCORING_NOTE, OBJECTIVE_SCORING_NOTE } from "./practice/TaskTips.jsx";
-import { ANSWER_MAX_LENGTH, BLANK_MAX_LENGTH, BLANK_CHAR_LIMITS, TASK_CHAR_LIMITS, countCharacters } from "./practice/answerLimits.js";
+import { ANSWER_MAX_LENGTH, BLANK_MAX_LENGTH, BLANK_CHAR_LIMITS, TASK_CHAR_LIMITS, countCharacters, countWords } from "./practice/answerLimits.js";
 import { audioUrl } from "./practice/listeningData/shared.js";
 import { mediaUrl } from "./mediaUrl.js";
 import { localTranscriptFor, TRANSCRIPT_IS_ANSWER } from "./practice/listeningData/localTranscripts.js";
@@ -885,6 +885,11 @@ export function ListeningTask({ question, testSessionId, onAnswered, existingRes
             placeholder="Type your response..." disabled={!!result} maxLength={ANSWER_MAX_LENGTH}/>
           {charLimit !== null && !result && (
             <p className={charCount >= charLimit ? "typed-answer__count is-full" : "typed-answer__count"}>
+              {/* Write From Dictation only: a live word count, counted the way Email Writing counts.
+                  Informational — it adds no word limit. */}
+              {question.type === "write-dictation" && !testSessionId && <>
+                <span className="num-mono" data-testid="dictation-word-count">{countWords(text)}</span> words ·{" "}
+              </>}
               <span className="num-mono">{charCount}</span>/{charLimit} characters
               {charCount >= charLimit && " — limit reached. Spaces are not counted."}
             </p>
