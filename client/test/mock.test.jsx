@@ -14,7 +14,8 @@ vi.mock("../src/api.js", () => ({
       questions: { types: vi.fn(), stats: vi.fn(), list: vi.fn(), get: vi.fn(), create: vi.fn(), update: vi.fn(), setStatus: vi.fn(), remove: vi.fn() }
     },
     dashboard: vi.fn(), plan: vi.fn(), questions: vi.fn(), questionIndex: vi.fn(() => Promise.resolve({ questions: [] })), history: vi.fn(), submit: vi.fn(), retryEvaluation: vi.fn(),
-    testSessions: { start: vi.fn(), get: vi.fn(), complete: vi.fn(), list: vi.fn(), active: vi.fn() }
+    testSessions: { start: vi.fn(), get: vi.fn(), complete: vi.fn(), list: vi.fn(), active: vi.fn() },
+    pteCoreMock: { plan: vi.fn(), start: vi.fn(), active: vi.fn(), complete: vi.fn(), result: vi.fn() }
   }
 }));
 
@@ -36,11 +37,32 @@ function mockQuestions() {
   }));
 }
 
+const TASK_PLAN = [{ section: "reading", type: "mcq-single", label: "Multiple Choice, Single Answer", min: 1, max: 4, issued: 4 }];
+
 function startedSession(msFromNow = 20 * 60 * 1000) {
   return {
-    testSession: { _id: "ts1", status: "IN_PROGRESS", totalQuestions: 4, expiresAt: new Date(Date.now() + msFromNow).toISOString() },
+    testSession: { _id: "ts1", status: "IN_PROGRESS", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN,
+      questionIds: ["q0", "q1", "q2", "q3"], expiresAt: new Date(Date.now() + msFromNow).toISOString() },
     questions: mockQuestions()
   };
+}
+
+// The PTE Core mock list (GET /api/pte-core-mock/plan): five mocks, each ready to start.
+function mockPlan(overrides = {}) {
+  return {
+    sections: ["speaking", "listening", "writing", "reading"],
+    plan: [{ section: "reading", type: "mcq-single", label: "Multiple Choice, Single Answer", min: 1, max: 4, perMock: 4, available: 20 }],
+    mocks: [1, 2, 3, 4, 5].map(number => ({ number, built: true, ready: true, totalQuestions: 4, shortfalls: [], attempts: 0, lastResult: null })),
+    questionsPerMock: 4, shortfalls: [], shortfallOverride: false, ready: true,
+    minQuestions: 4, maxQuestions: 4, minDurationMinutes: 6, maxDurationMinutes: 6,
+    ...overrides
+  };
+}
+
+// Starting a mock: the list's row for Mock Test N, then its Start (or Re-attempt) button.
+async function clickStartMock(number = 1) {
+  const cell = await screen.findByText(`Mock Test ${number}`);
+  fireEvent.click(within(cell.closest("tr")).getByRole("button", { name: /^(Start|Re-attempt)$/ }));
 }
 
 function objectiveResult(overrides = {}) {
@@ -62,8 +84,9 @@ async function answerCurrentQuestion() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  // No attempt open unless a test says otherwise, so the start screen is reached as before.
-  api.testSessions.active.mockResolvedValue({ testSession: null });
+  // No attempt open unless a test says otherwise, so the mock list is reached as before.
+  api.pteCoreMock.active.mockResolvedValue({ testSession: null });
+  api.pteCoreMock.plan.mockResolvedValue(mockPlan());
   api.dashboard.mockResolvedValue({ stats: { overall: 0, practiceCount: 0, streak: 0, targetScore: 79 }, bySection: [], recent: [] });
 });
 
@@ -77,9 +100,9 @@ describe("Mock test — Save and Submit are different commitments", () => {
   // final and locks the question. Only submitted answers are ever scored, so a draft left
   // unsubmitted counts for nothing — which is what the finish confirmation has to say.
   it("lets a saved answer be changed, and sends nothing to the server", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
 
     fireEvent.click((await screen.findAllByText("A"))[0]);
@@ -106,10 +129,10 @@ describe("Mock test — Save and Submit are different commitments", () => {
   });
 
   it("locks the question on submit and withholds the verdict", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     api.submit.mockResolvedValue({ submission: objectiveResult({ answer: 0 }) });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
 
     fireEvent.click((await screen.findAllByText("A"))[0]);
@@ -125,9 +148,9 @@ describe("Mock test — Save and Submit are different commitments", () => {
   });
 
   it("warns that saved answers score nothing before finishing", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
 
     fireEvent.click((await screen.findAllByText("A"))[0]);
@@ -139,13 +162,13 @@ describe("Mock test — Save and Submit are different commitments", () => {
   });
 
   it("offers no Save for speaking — a recording is one take", async () => {
-    api.testSessions.start.mockResolvedValue({
+    api.pteCoreMock.start.mockResolvedValue({
       testSession: { _id: "ts-speaking", status: "IN_PROGRESS", totalQuestions: 1, expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString() },
       questions: [{ _id: "sp1", section: "speaking", type: "respond-to-situation",
         title: "Respond to a Situation", prompt: "Your friends want Italian food.", evaluationType: "subjective" }]
     });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
 
     await screen.findByText("Your friends want Italian food.");
     expect(screen.queryByRole("button", { name: "Save" })).not.toBeInTheDocument();
@@ -154,21 +177,21 @@ describe("Mock test — Save and Submit are different commitments", () => {
 
 describe("Mock test — drafts survive a refresh", () => {
   it("restores saved answers from storage and clears them when the test finishes", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     const { unmount } = renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
 
     fireEvent.click((await screen.findAllByText("A"))[0]);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     // Written under a key scoped to this attempt, so a later test never inherits these answers.
-    await waitFor(() => expect(localStorage.getItem("pte_mock_drafts_ts1")).toBeTruthy());
+    await waitFor(() => expect(localStorage.getItem("pte_core_mock_drafts_ts1")).toBeTruthy());
 
     // Simulate a refresh: same session comes back, the draft is still there.
     unmount();
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
     await waitFor(() => {
       const option = screen.getAllByText("A")[0].closest("label");
@@ -176,21 +199,22 @@ describe("Mock test — drafts survive a refresh", () => {
     });
 
     // Finishing ends the attempt, so the drafts have nothing left to restore.
-    api.testSessions.complete.mockResolvedValue({
+    api.pteCoreMock.complete.mockResolvedValue({
       testSession: { _id: "ts1", status: "COMPLETED", totalScore: 0, totalMaxScore: 4, sectionScores: [] },
       results: []
     });
     fireEvent.click(screen.getByRole("button", { name: "Finish Test" }));
     const confirms = await screen.findAllByRole("button", { name: "Finish Test" });
     fireEvent.click(confirms[confirms.length - 1]);
-    await waitFor(() => expect(localStorage.getItem("pte_mock_drafts_ts1")).toBeNull());
+    await waitFor(() => expect(localStorage.getItem("pte_core_mock_drafts_ts1")).toBeNull());
   });
 });
 
 describe("Mock test — the report reports what actually happened", () => {
   function completedWith(results, totals) {
-    api.testSessions.complete.mockResolvedValue({
-      testSession: { _id: "ts1", status: "COMPLETED", sectionScores: [], ...totals },
+    api.pteCoreMock.complete.mockResolvedValue({
+      // As the server sends it: the whole session, including how many questions it issued.
+      testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN, sectionScores: [], ...totals },
       results
     });
   }
@@ -200,31 +224,33 @@ describe("Mock test — the report reports what actually happened", () => {
     // The confirmation adds a second "Finish Test"; the dialog's is the last one rendered.
     const confirms = await screen.findAllByRole("button", { name: "Finish Test" });
     fireEvent.click(confirms[confirms.length - 1]);
-    await screen.findByText("Practice Score");
+    await screen.findByText("Overall Practice Score");
   }
 
   it("counts attempted and not attempted from the rows the server returns", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     completedWith(
       [{ _id: "r1", section: "reading", type: "mcq-single", score: 1, maxScore: 1, evaluationStatus: "COMPLETED" },
        { _id: "r2", section: "reading", type: "mcq-single", score: 0, maxScore: 1, evaluationStatus: "COMPLETED" }],
       { totalScore: 1, totalMaxScore: 2 }
     );
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
     await finishTest();
 
     // Four questions in the attempt, two rows came back.
-    const attempted = screen.getByText("Attempted").closest(".metric");
-    const notAttempted = screen.getByText("Not attempted").closest(".metric");
+    // Scoped to the summary: the task table below also has an "Attempted" column.
+    const summary = within(document.querySelector(".exam-report__summary"));
+    const attempted = summary.getByText("Attempted").closest(".metric");
+    const notAttempted = summary.getByText("Not attempted").closest(".metric");
     expect(attempted).toHaveTextContent("2");
     expect(attempted).toHaveTextContent("of 4 questions");
     expect(notAttempted).toHaveTextContent("2");
   });
 
   it("pages the per-question table instead of printing all eighty rows", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     // Twelve answers: enough to need a second page at ten per page.
     completedWith(
       Array.from({ length: 12 }, (_, i) => ({
@@ -234,7 +260,7 @@ describe("Mock test — the report reports what actually happened", () => {
       { totalScore: 12, totalMaxScore: 12 }
     );
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
     await finishTest();
 
@@ -251,13 +277,13 @@ describe("Mock test — the report reports what actually happened", () => {
   });
 
   it("shows no pager when every answer fits on one page", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     completedWith(
       [{ _id: "r1", section: "reading", type: "mcq-single", mark: 1, evaluationStatus: "COMPLETED", question: { title: "Only Answer" } }],
       { totalScore: 1, totalMaxScore: 4 }
     );
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
     await finishTest();
 
@@ -266,7 +292,7 @@ describe("Mock test — the report reports what actually happened", () => {
   });
 
   it("reports marks earned out of the questions issued, never a raw total", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     // One mark per question: three earned out of the four the attempt issued.
     completedWith(
       [{ _id: "r1", section: "reading", type: "mcq-single", mark: 1, evaluationStatus: "COMPLETED" },
@@ -276,7 +302,7 @@ describe("Mock test — the report reports what actually happened", () => {
       { totalScore: 2.5, totalMaxScore: 4 }
     );
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
     await finishTest();
 
@@ -312,7 +338,7 @@ describe("Mock test — the paper is never marked mid-exam", () => {
   }];
 
   it("keeps a chosen word neutral after submitting, never green or red", async () => {
-    api.testSessions.start.mockResolvedValue({
+    api.pteCoreMock.start.mockResolvedValue({
       testSession: { _id: "ts1", status: "IN_PROGRESS", totalQuestions: 1, expiresAt: new Date(Date.now() + 1200000).toISOString() },
       questions: HIGHLIGHT
     });
@@ -321,7 +347,7 @@ describe("Mock test — the paper is never marked mid-exam", () => {
         evaluationStatus: "COMPLETED", feedback: { correct: false, correctIndexes: [0] } }
     });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Clock");
 
     fireEvent.click(screen.getByRole("button", { name: "success" }));
@@ -340,22 +366,22 @@ describe("Mock test — the paper is never marked mid-exam", () => {
   });
 
   it("offers no Answer reveal during a mock", async () => {
-    api.testSessions.start.mockResolvedValue({
+    api.pteCoreMock.start.mockResolvedValue({
       testSession: { _id: "ts1", status: "IN_PROGRESS", totalQuestions: 1, expiresAt: new Date(Date.now() + 1200000).toISOString() },
       questions: HIGHLIGHT
     });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Clock");
 
     expect(screen.queryByRole("button", { name: /^(Answer|Hide Answer)$/ })).not.toBeInTheDocument();
   });
 
   it("confirms a submission with a toast, since nothing else changes on screen", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     api.submit.mockResolvedValue({ submission: objectiveResult({ answer: 0 }) });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Reading Q1");
 
     fireEvent.click((await screen.findAllByText("A"))[0]);
@@ -378,17 +404,17 @@ describe("Mock test — a refresh resumes the attempt", () => {
   };
 
   it("reopens the test itself, not the start screen", async () => {
-    api.testSessions.active.mockResolvedValue(IN_PROGRESS);
+    api.pteCoreMock.active.mockResolvedValue(IN_PROGRESS);
     renderAt("/mock", studentAuthUser());
 
     // Straight back into the attempt; no invitation to abandon it.
     expect(await screen.findByText("Reading Q1")).toBeInTheDocument();
-    expect(screen.queryByText("Start Mock Test")).not.toBeInTheDocument();
-    expect(api.testSessions.start).not.toHaveBeenCalled();
+    expect(screen.queryByText("Choose a mock test")).not.toBeInTheDocument();
+    expect(api.pteCoreMock.start).not.toHaveBeenCalled();
   });
 
   it("brings back answers already submitted, still locked", async () => {
-    api.testSessions.active.mockResolvedValue(IN_PROGRESS);
+    api.pteCoreMock.active.mockResolvedValue(IN_PROGRESS);
     renderAt("/mock", studentAuthUser());
     await screen.findByText("Reading Q1");
 
@@ -399,17 +425,19 @@ describe("Mock test — a refresh resumes the attempt", () => {
     expect(submitButton()).not.toBeInTheDocument();
   });
 
-  it("falls back to the start screen when nothing is open", async () => {
-    api.testSessions.active.mockResolvedValue({ testSession: null });
+  it("falls back to the mock list when nothing is open", async () => {
+    api.pteCoreMock.active.mockResolvedValue({ testSession: null });
     renderAt("/mock", studentAuthUser());
-    expect(await screen.findByText("Start Mock Test")).toBeInTheDocument();
+    expect(await screen.findByText("Choose a mock test")).toBeInTheDocument();
+    expect(await screen.findAllByRole("button", { name: "Start" })).toHaveLength(5);
   });
 
   it("still offers a fresh attempt if the lookup fails", async () => {
     // A failed check must never block the student from starting a test.
-    api.testSessions.active.mockRejectedValue(new Error("network"));
+    api.pteCoreMock.active.mockRejectedValue(new Error("network"));
     renderAt("/mock", studentAuthUser());
-    expect(await screen.findByText("Start Mock Test")).toBeInTheDocument();
+    expect(await screen.findByText("Choose a mock test")).toBeInTheDocument();
+    expect(await screen.findAllByRole("button", { name: "Start" })).toHaveLength(5);
   });
 });
 
@@ -421,13 +449,13 @@ describe("Mock test — revisiting an answered question", () => {
   // This is the opposite of standalone practice, which allows unlimited retries and deliberately
   // reopens a question clean (see test/retryAttempt.test.jsx).
   it("shows the stored answer and score again, and does not re-submit", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     // answer: 0 is the index of option "A", which answerCurrentQuestion() clicks. A real
     // submission carries it; without it there is nothing to seed the restored selection from.
     api.submit.mockResolvedValue({ submission: objectiveResult({ answer: 0 }) });
     renderAt("/mock", studentAuthUser());
 
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await answerCurrentQuestion();
     expect(api.submit).toHaveBeenCalledTimes(1);
 
@@ -446,10 +474,10 @@ describe("Mock test — revisiting an answered question", () => {
   });
 
   it("leaves an unanswered question blank when revisited", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
 
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     fireEvent.click(await screen.findByText("Next"));
     await screen.findByText("Reading Q2");
     fireEvent.click(screen.getByText("Previous"));
@@ -465,10 +493,10 @@ describe("Mock test — revisiting an answered question", () => {
 
 describe("Mock test — countdown timer", () => {
   it("renders a countdown once the mock starts", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
 
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     expect(await screen.findByText("Time Remaining")).toBeInTheDocument();
 
     // Not an exact "20:00": this runs on real timers, so if the Mock chunk takes a moment to
@@ -480,10 +508,10 @@ describe("Mock test — countdown timer", () => {
 
   it("counts down as real time (simulated) elapses", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
 
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("20:00");
 
     await vi.advanceTimersByTimeAsync(61 * 1000);
@@ -492,34 +520,34 @@ describe("Mock test — countdown timer", () => {
 
   it("stops ticking after the component unmounts — no interval left running", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     const { unmount } = renderAt("/mock", studentAuthUser());
 
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("20:00");
     unmount();
 
     await vi.advanceTimersByTimeAsync(20 * 60 * 1000 + 5000);
     // If the interval were still running it would have fired the auto-submit complete() call.
-    expect(api.testSessions.complete).not.toHaveBeenCalled();
+    expect(api.pteCoreMock.complete).not.toHaveBeenCalled();
   });
 });
 
 describe("Mock test — question overview and navigation", () => {
   it("renders one overview entry per issued question", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
 
     await screen.findByText("Question 1 of 4");
     for (let i = 1; i <= 4; i++) expect(screen.getByRole("button", { name: String(i) })).toBeInTheDocument();
   });
 
   it("marks the current question and updates answered/unanswered state as questions are answered", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     api.submit.mockResolvedValue({ submission: objectiveResult() });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     const q1Button = screen.getByRole("button", { name: "1" });
@@ -540,9 +568,9 @@ describe("Mock test — question overview and navigation", () => {
   });
 
   it("lets Next advance past an unanswered question, matching the overview strip's own free navigation", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     // Question 1 is never answered here — Next must still be enabled and work.
@@ -555,20 +583,20 @@ describe("Mock test — question overview and navigation", () => {
 
 describe("Mock test — finish confirmation", () => {
   it("shows a confirmation dialog instead of completing immediately", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
     expect(await screen.findByRole("dialog")).toBeInTheDocument();
-    expect(api.testSessions.complete).not.toHaveBeenCalled();
+    expect(api.pteCoreMock.complete).not.toHaveBeenCalled();
   });
 
   it("says how many were attempted, and what leaving the rest behind costs", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
@@ -580,9 +608,9 @@ describe("Mock test — finish confirmation", () => {
   });
 
   it("cancel closes the dialog and never calls complete", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
@@ -590,62 +618,81 @@ describe("Mock test — finish confirmation", () => {
     fireEvent.click(screen.getByText("Cancel"));
 
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
-    expect(api.testSessions.complete).not.toHaveBeenCalled();
+    expect(api.pteCoreMock.complete).not.toHaveBeenCalled();
   });
 
   it("only calls complete once the dialog is confirmed", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
-    api.testSessions.complete.mockResolvedValue({ testSession: { status: "COMPLETED", totalScore: 2, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 2, maxScore: 4 }] } });
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockResolvedValue({ testSession: { status: "COMPLETED", totalScore: 2, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 2, maxScore: 4 }] } });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
     await screen.findByRole("dialog");
     fireEvent.click(screen.getAllByText("Finish Test")[1]); // the confirm-panel's button, not the trigger
 
-    await waitFor(() => expect(api.testSessions.complete).toHaveBeenCalledTimes(1));
-    expect(await screen.findByText("Practice Score")).toBeInTheDocument();
+    await waitFor(() => expect(api.pteCoreMock.complete).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("Overall Practice Score")).toBeInTheDocument();
   });
 });
 
 describe("Mock test — expiry", () => {
-  it("auto-submits exactly once when the countdown reaches zero, and shows the expired state cleanly", async () => {
+  // The PTE Core mock scores an attempt whose time ran out from the answers submitted in time; the
+  // original mock refused it and showed an "expired" screen with no result at all.
+  const timedOutResult = () => ({
+    testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN,
+      totalScore: 0, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 0, maxScore: 4 }] },
+    results: [], timedOut: true
+  });
+
+  it("auto-submits exactly once when the countdown reaches zero, and shows the report with a time-ran-out note", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    api.testSessions.start.mockResolvedValue(startedSession(2000));
-    api.testSessions.complete.mockRejectedValue(Object.assign(new Error("Your allotted test time has ended."), { code: "TEST_SESSION_EXPIRED" }));
+    api.pteCoreMock.start.mockResolvedValue(startedSession(2000));
+    api.pteCoreMock.complete.mockResolvedValue(timedOutResult());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     await vi.advanceTimersByTimeAsync(2500);
-    expect(await screen.findByText("Mock Test Expired")).toBeInTheDocument();
-    expect(screen.getByText(/Your allotted test time has ended\. Your test can no longer accept answers\./)).toBeInTheDocument();
+    expect(await screen.findByText("Mock Test 1 Complete")).toBeInTheDocument();
+    expect(screen.getByText(/Time ran out before the test was submitted/)).toBeInTheDocument();
 
     await vi.advanceTimersByTimeAsync(10000);
-    expect(api.testSessions.complete).toHaveBeenCalledTimes(1); // never retried automatically
+    expect(api.pteCoreMock.complete).toHaveBeenCalledTimes(1); // never retried automatically
   });
 
-  it("never shows a fabricated score when the server rejects the auto-submit as expired", async () => {
+  it("never shows a fabricated score when scoring at time-up fails", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    api.testSessions.start.mockResolvedValue(startedSession(1000));
-    api.testSessions.complete.mockRejectedValue(Object.assign(new Error("expired"), { code: "TEST_SESSION_EXPIRED" }));
+    api.pteCoreMock.start.mockResolvedValue(startedSession(1000));
+    api.pteCoreMock.complete.mockRejectedValue(new Error("Network error"));
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     await vi.advanceTimersByTimeAsync(1500);
-    await screen.findByText("Mock Test Expired");
-    expect(screen.queryByText("Practice Score")).not.toBeInTheDocument();
+    await waitFor(() => expect(api.pteCoreMock.complete).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("Network error")).toBeInTheDocument();
+    expect(screen.queryByText("Overall Practice Score")).not.toBeInTheDocument();
+  });
+
+  it("scores an attempt whose time ran out while the student was away, when they come back", async () => {
+    api.pteCoreMock.active.mockResolvedValue({ testSession: null, expiredSessionId: "ts1" });
+    api.pteCoreMock.complete.mockResolvedValue(timedOutResult());
+    renderAt("/mock", studentAuthUser());
+    expect(await screen.findByText("Mock Test 1 Complete")).toBeInTheDocument();
+    expect(api.pteCoreMock.complete).toHaveBeenCalledWith("ts1");
+    expect(screen.getByText(/Time ran out before the test was submitted/)).toBeInTheDocument();
   });
 });
 
 describe("Mock test — duplicate completion", () => {
   it("shows a dedicated already-completed state instead of a generic error", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
-    api.testSessions.complete.mockRejectedValue(Object.assign(new Error("already completed"), { code: "SESSION_ALREADY_COMPLETED" }));
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockRejectedValue(Object.assign(new Error("already completed"), { code: "SESSION_ALREADY_COMPLETED" }));
+    api.pteCoreMock.result.mockRejectedValue(new Error("unavailable"));
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
@@ -654,13 +701,30 @@ describe("Mock test — duplicate completion", () => {
 
     expect(await screen.findByText("This Test Was Already Completed")).toBeInTheDocument();
   });
+
+  it("shows the report that already exists when the test was finished elsewhere", async () => {
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockRejectedValue(Object.assign(new Error("already completed"), { code: "SESSION_ALREADY_COMPLETED" }));
+    api.pteCoreMock.result.mockResolvedValue({ testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4,
+      taskPlan: TASK_PLAN, totalScore: 3, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 3, maxScore: 4 }] }, results: [] });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+    await screen.findByText("Question 1 of 4");
+
+    fireEvent.click(screen.getByText("Finish Test"));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getAllByText("Finish Test")[1]);
+
+    expect(await screen.findByText("Mock Test 1 Complete")).toBeInTheDocument();
+    expect(api.pteCoreMock.result).toHaveBeenCalledWith("ts1");
+  });
 });
 
 describe("Mock test — progress bar", () => {
   it("reflects the current question position and updates on Next, Previous, and overview navigation", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     const bar = screen.getByRole("progressbar");
@@ -681,9 +745,9 @@ describe("Mock test — progress bar", () => {
 
 describe("Mock test — Finish sits with the clock", () => {
   it("is in the status row beside the timer, and there is only one of it", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     const finishButtons = screen.getAllByRole("button", { name: "Finish Test" });
@@ -696,9 +760,9 @@ describe("Mock test — Finish sits with the clock", () => {
   });
 
   it("takes the primary tier on the last question, where finishing is the way forward", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     expect(screen.getByRole("button", { name: "Finish Test" }).className).toContain("btn--tertiary");
@@ -718,9 +782,9 @@ describe("Mock test — Finish sits with the clock", () => {
 
 describe("Mock test — where the question overview lives", () => {
   it("sits in the mock's own right-hand column, beside the question rather than above it", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     const overview = document.querySelector(".mock-qnav");
@@ -733,9 +797,9 @@ describe("Mock test — where the question overview lives", () => {
   });
 
   it("still numbers every question by its position in the whole test", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     const numbers = [...document.querySelectorAll(".mock-qnav-item")].map(b => b.textContent);
@@ -745,9 +809,9 @@ describe("Mock test — where the question overview lives", () => {
 
 describe("Mock test — the overview survives moving between questions", () => {
   it("keeps the very same DOM node across Next, so it cannot flicker or jump", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     const before = document.querySelector(".mock-qnav");
@@ -763,9 +827,9 @@ describe("Mock test — the overview survives moving between questions", () => {
   });
 
   it("still moves the current-question highlight", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     const items = () => [...document.querySelectorAll(".mock-qnav-item")];
@@ -780,9 +844,9 @@ describe("Mock test — the overview survives moving between questions", () => {
 
 describe("Mock test — no coaching during a scored exam", () => {
   it("hides the tips panel, which ordinary practice shows", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     expect(document.querySelector(".panel.tips")).toBeNull();
@@ -791,13 +855,13 @@ describe("Mock test — no coaching during a scored exam", () => {
   });
 
   it("hides the writing composition panel too — the rail holds the overview and nothing else", async () => {
-    api.testSessions.start.mockResolvedValue({
+    api.pteCoreMock.start.mockResolvedValue({
       testSession: { _id: "ts2", status: "IN_PROGRESS", totalQuestions: 1, expiresAt: new Date(Date.now() + 9e5).toISOString() },
       questions: [{ _id: "w1", section: "writing", type: "swt", title: "Summarize Written Text",
         prompt: "Summarize in one sentence.", passage: "A passage.", evaluationType: "subjective" }]
     });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByPlaceholderText("Type your answer here...");
 
     expect(document.querySelector(".compose-panel")).toBeNull();
@@ -806,13 +870,13 @@ describe("Mock test — no coaching during a scored exam", () => {
   });
 
   it("still enforces and reports the character cap with the panel hidden", async () => {
-    api.testSessions.start.mockResolvedValue({
+    api.pteCoreMock.start.mockResolvedValue({
       testSession: { _id: "ts3", status: "IN_PROGRESS", totalQuestions: 1, expiresAt: new Date(Date.now() + 9e5).toISOString() },
       questions: [{ _id: "w2", section: "writing", type: "swt", title: "Summarize Written Text",
         prompt: "Summarize in one sentence.", passage: "A passage.", evaluationType: "subjective" }]
     });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     const textarea = await screen.findByPlaceholderText("Type your answer here...");
 
     // Hiding the readout must not mean losing the limit. SWT caps at 500 characters, spaces
@@ -844,10 +908,10 @@ describe("Mock test — no coaching during a scored exam", () => {
 
 describe("Mock test — confirming a completed test", () => {
   it("still asks before submitting when every question has been attempted", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     api.submit.mockResolvedValue({ submission: objectiveResult() });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     for (let i = 0; i < 4; i++) {
@@ -864,7 +928,7 @@ describe("Mock test — confirming a completed test", () => {
     expect(dialog).toHaveTextContent("You have attempted all 4 questions");
     expect(dialog).toHaveTextContent("Are you sure you want to submit?");
     // Nothing is submitted until the student confirms, finished or not.
-    expect(api.testSessions.complete).not.toHaveBeenCalled();
+    expect(api.pteCoreMock.complete).not.toHaveBeenCalled();
   });
 });
 
@@ -885,9 +949,9 @@ describe("Mock test — a question never inherits the previous one's answer", ()
   }
 
   async function startAt(questions) {
-    api.testSessions.start.mockResolvedValue(sessionOf(questions));
+    api.pteCoreMock.start.mockResolvedValue(sessionOf(questions));
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByRole("button", { name: "Start Mock Test" }));
+    await clickStartMock();
   }
 
   it("writing: the next question opens with an empty editor and no evaluation", async () => {
@@ -963,10 +1027,10 @@ describe("Mock test — a question never inherits the previous one's answer", ()
 describe("Mock test — Finish button loading state", () => {
   it("shows 'Finishing...' while completion is in flight, and prevents a second completion request", async () => {
     let resolveComplete;
-    api.testSessions.start.mockResolvedValue(startedSession());
-    api.testSessions.complete.mockReturnValue(new Promise(res => { resolveComplete = res; }));
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockReturnValue(new Promise(res => { resolveComplete = res; }));
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
@@ -979,24 +1043,24 @@ describe("Mock test — Finish button loading state", () => {
     expect(finishingButton).toBeDisabled();
     expect(finishingButton).toHaveAttribute("aria-busy", "true");
     fireEvent.click(finishingButton); // clicking a disabled button fires nothing
-    expect(api.testSessions.complete).toHaveBeenCalledTimes(1);
+    expect(api.pteCoreMock.complete).toHaveBeenCalledTimes(1);
 
     resolveComplete({ testSession: { status: "COMPLETED", totalScore: 1, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 1, maxScore: 4 }] } });
-    expect(await screen.findByText("Practice Score")).toBeInTheDocument();
+    expect(await screen.findByText("Overall Practice Score")).toBeInTheDocument();
   });
 
   it("restores the normal Finish Test label if completion fails with a generic error", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
-    api.testSessions.complete.mockRejectedValue(new Error("Network error"));
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockRejectedValue(new Error("Network error"));
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
     await screen.findByRole("dialog");
     fireEvent.click(screen.getAllByText("Finish Test")[1]);
 
-    await waitFor(() => expect(api.testSessions.complete).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.pteCoreMock.complete).toHaveBeenCalledTimes(1));
     const restoredButton = await screen.findByText("Finish Test");
     expect(restoredButton).not.toBeDisabled();
     // The failure is a toast now: the test is still on screen and still finishable, so the
@@ -1007,43 +1071,42 @@ describe("Mock test — Finish button loading state", () => {
 
 describe("Mock test — accessible state announcements", () => {
   it("announces finishing and completion politely, without interrupting", async () => {
-    api.testSessions.start.mockResolvedValue(startedSession());
-    api.testSessions.complete.mockResolvedValue({ testSession: { status: "COMPLETED", totalScore: 1, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 1, maxScore: 4 }] } });
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockResolvedValue({ testSession: { status: "COMPLETED", totalScore: 1, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 1, maxScore: 4 }] } });
     const { container } = renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     fireEvent.click(screen.getByText("Finish Test"));
     await screen.findByRole("dialog");
     fireEvent.click(screen.getAllByText("Finish Test")[1]);
 
-    await screen.findByText("Practice Score");
+    await screen.findByText("Overall Practice Score");
     const politeRegion = container.querySelector('[aria-live="polite"]');
     expect(politeRegion.textContent).toBe("Your mock test has been completed and scored.");
   });
 
-  it("announces expiry assertively", async () => {
+  it("announces time-up assertively", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    api.testSessions.start.mockResolvedValue(startedSession(1000));
-    api.testSessions.complete.mockRejectedValue(Object.assign(new Error("expired"), { code: "TEST_SESSION_EXPIRED" }));
+    api.pteCoreMock.start.mockResolvedValue(startedSession(1000));
+    let resolveComplete;
+    api.pteCoreMock.complete.mockReturnValue(new Promise(res => { resolveComplete = res; }));
     const { container } = renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     await vi.advanceTimersByTimeAsync(1500);
-    await screen.findByText("Mock Test Expired");
-    // Both the timer's own "time is up" announcement and finish()'s subsequent server-rejection
-    // announcement fire in sequence (two real, separate state updates a screen reader would
-    // announce one after the other) — asserting the final, most specific one here.
+    await screen.findByText("Time's Up");
     const assertiveRegion = container.querySelector('[aria-live="assertive"]');
-    expect(assertiveRegion.textContent).toBe("Your test session has expired.");
+    expect(assertiveRegion.textContent).toBe("Time is up. Submitting your test now.");
+    resolveComplete({ testSession: { _id: "ts1", status: "COMPLETED", totalScore: 0, totalMaxScore: 4, sectionScores: [] }, results: [], timedOut: true });
   });
 
   it("does not spam an announcement on every timer tick — only once when crossing the low-time threshold", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    api.testSessions.start.mockResolvedValue(startedSession(5 * 60 * 1000)); // 5 minutes, so it crosses the 2-minute mark mid-test
+    api.pteCoreMock.start.mockResolvedValue(startedSession(5 * 60 * 1000)); // 5 minutes, so it crosses the 2-minute mark mid-test
     const { container } = renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     await screen.findByText("Question 1 of 4");
 
     await vi.advanceTimersByTimeAsync(100 * 1000); // 200s remaining — still above the 2-minute threshold
@@ -1061,10 +1124,10 @@ describe("Mock test — admin is unaffected by the student subscription-logout t
     api.admin.getStats.mockResolvedValue({ totalUsers: 0, accountStatus: { active: 0, blocked: 0, suspended: 0 }, paymentStatus: { pending: 0, paid: 0, failed: 0, refunded: 0 }, subscription: { active: 0, expired: 0, notActivated: 0, expiringWithin7Days: 0 } });
     api.admin.getAuditLog.mockResolvedValue({ logs: [] });
     api.admin.questions.stats.mockResolvedValue({ total: 0, active: 0, inactive: 0, bySection: {}, byEvaluationType: {}, byDifficulty: {} });
-    api.testSessions.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
     renderAt("/mock", adminAuthUser());
 
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
     expect(await screen.findByText("20:00")).toBeInTheDocument();
 
     await vi.advanceTimersByTimeAsync(60 * 1000);
@@ -1108,7 +1171,7 @@ describe("Mock test — speaking question identity (result must not leak between
   });
 
   it("clears question 1's AI result when navigating to question 2, and shows question 2's own prompt/audio", async () => {
-    api.testSessions.start.mockResolvedValue({
+    api.pteCoreMock.start.mockResolvedValue({
       testSession: { _id: "ts-speaking", status: "IN_PROGRESS", totalQuestions: 2, expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString() },
       questions: speakingMockQuestions()
     });
@@ -1117,14 +1180,14 @@ describe("Mock test — speaking question identity (result must not leak between
         scoringMethod: "heuristic", feedback: { strengths: ["Clear response"], improvements: [], overall: "Question 1's feedback.", note: "n", scoringMethod: "heuristic" } }
     });
     renderAt("/mock", studentAuthUser());
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    await clickStartMock();
 
     // Answer question 1.
     expect(await screen.findByText("Situation one: your friends want Italian food.")).toBeInTheDocument();
     fireEvent.click(await screen.findByText("Start Recording"));
-    await screen.findByText("Stop Recording");
-    fireEvent.click(screen.getByText("Stop Recording"));
+    // One take in a mock: no Stop — Submit ends the recording and sends it.
     await waitFor(() => expect(screen.getByRole("button", { name: "Submit for AI Feedback" })).not.toBeDisabled());
+    expect(screen.queryByText("Stop Recording")).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("Submit for AI Feedback"));
     await waitFor(() => expect(submitButton()).not.toBeInTheDocument());
     expect(screen.queryByText("Question 1's feedback.")).not.toBeInTheDocument();
@@ -1138,5 +1201,156 @@ describe("Mock test — speaking question identity (result must not leak between
     expect(screen.getByText("Start Recording")).toBeInTheDocument();
     const audioEl = document.querySelector("audio.audio");
     expect(audioEl.getAttribute("src")).toBe("/audio/respond-to-situation/respond-to-situation-02.wav");
+  });
+});
+
+describe("PTE Core mock list", () => {
+  it("lists the five mocks with their size, each with its own Start", async () => {
+    renderAt("/mock", studentAuthUser());
+    expect(await screen.findByText("Choose a mock test")).toBeInTheDocument();
+    for (let n = 1; n <= 5; n++) expect(screen.getByText(`Mock Test ${n}`)).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Start" })).toHaveLength(5);
+  });
+
+  it("starts the mock that was chosen", async () => {
+    api.pteCoreMock.start.mockResolvedValue({ ...startedSession(), testSession: { ...startedSession().testSession, mockNumber: 3 } });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock(3);
+    expect(await screen.findByText("Question 1 of 4")).toBeInTheDocument();
+    expect(api.pteCoreMock.start).toHaveBeenCalledWith(3);
+    expect(screen.getByRole("heading", { name: "Mock Test 3" })).toBeInTheDocument();
+  });
+
+  it("offers a re-attempt for a mock already taken, with its attempts and last score", async () => {
+    const plan = mockPlan();
+    plan.mocks[0] = { ...plan.mocks[0], attempts: 2, lastResult: { totalScore: 3, totalMaxScore: 4, submittedAt: new Date().toISOString() } };
+    api.pteCoreMock.plan.mockResolvedValue(plan);
+    renderAt("/mock", studentAuthUser());
+    const row = (await screen.findByText("Mock Test 1")).closest("tr");
+    expect(within(row).getByRole("button", { name: "Re-attempt" })).toBeInTheDocument();
+    expect(row).toHaveTextContent("Attempted");
+    expect(row).toHaveTextContent("3/4");
+  });
+
+  it("shows a mock without enough questions as such, and it cannot be started", async () => {
+    const plan = mockPlan();
+    plan.mocks[1] = { ...plan.mocks[1], built: false, ready: false,
+      shortfalls: [{ section: "reading", type: "mcq-single", label: "Multiple Choice, Single Answer", required: 4, available: 2, needed: 2 }] };
+    api.pteCoreMock.plan.mockResolvedValue(plan);
+    renderAt("/mock", studentAuthUser());
+    const row = (await screen.findByText("Mock Test 2")).closest("tr");
+    expect(row).toHaveTextContent("Not enough questions");
+    expect(within(row).getByRole("button", { name: "Start" })).toBeDisabled();
+  });
+
+  it("a student without all four sections cannot start any mock, and is told why", async () => {
+    const partial = { ...studentAuthUser(), sections: [{ section: "speaking", status: "ACTIVE", endDate: new Date(Date.now() + 9e8).toISOString() }] };
+    renderAt("/mock", partial);
+    await screen.findByText("Mock Test 1");
+    for (const button of screen.getAllByRole("button", { name: "Start" })) expect(button).toBeDisabled();
+    expect(screen.getByText(/Mock tests need all four sections active/)).toBeInTheDocument();
+  });
+
+  it("explains a refused start and refreshes the list", async () => {
+    api.pteCoreMock.start.mockRejectedValue(Object.assign(new Error("Mock Test 1 cannot start: the question bank does not hold enough active questions."), { code: "MOCK_BANK_INSUFFICIENT" }));
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+    expect(await screen.findByText(/Mock Test 1 cannot start/)).toBeInTheDocument();
+    await waitFor(() => expect(api.pteCoreMock.plan).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("Question 1 of 4")).not.toBeInTheDocument();
+  });
+});
+
+describe("PTE Core mock report", () => {
+  it("is titled by its mock and breaks the marks down by task", async () => {
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockResolvedValue({
+      testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN,
+        totalScore: 1, totalMaxScore: 4, sectionScores: [{ section: "reading", score: 1, maxScore: 4 }] },
+      results: [{ _id: "r1", section: "reading", type: "mcq-single", mark: 1, evaluationStatus: "COMPLETED", question: { _id: "q0", title: "Reading Q1", type: "mcq-single" } }]
+    });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+    await screen.findByText("Question 1 of 4");
+    fireEvent.click(screen.getByText("Finish Test"));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getAllByText("Finish Test")[1]);
+
+    expect(await screen.findByText("Mock Test 1 Complete")).toBeInTheDocument();
+    const taskTable = screen.getByText("Performance by task").closest("section");
+    const row = within(taskTable).getByText("Multiple Choice, Single Answer").closest("tr");
+    expect(row).toHaveTextContent("4"); // issued
+    expect(row).toHaveTextContent("1/4"); // marks of issued
+  });
+});
+
+// Speaking in a mock is one take, as in the real exam: once recording starts there is no Stop, no
+// re-record and no replay — only Submit — and the answer time running out submits it. Practice is
+// unaffected.
+describe("Mock test — one take for speaking", () => {
+  beforeEach(() => {
+    global.navigator.mediaDevices = {
+      getUserMedia: vi.fn(() => Promise.resolve({ getTracks: () => [{ stop: vi.fn() }] }))
+    };
+    global.MediaRecorder = class {
+      constructor(stream) { this.stream = stream; }
+      start() { this.ondataavailable?.({ data: new Blob(["fake-audio-bytes"], { type: "audio/webm" }) }); }
+      stop() { this.onstop?.(); }
+    };
+  });
+
+  const SPEAKING = {
+    "read-aloud": { title: "Exercise and Heart Health", prompt: "Read the passage aloud.", passage: "Regular exercise may help." },
+    "describe-image": { title: "Bar chart", prompt: "Describe the image.", imageUrl: "/question-images/describe-image/x.png" },
+    "answer-short-question": { title: "ASQ", prompt: "Answer the question.", audioUrl: "/audio/answer-short-question/x.wav" },
+    "respond-to-situation": { title: "RTS", prompt: "Your friends want Italian food.", audioUrl: "/audio/respond-to-situation/x.wav" }
+  };
+  function speakingSession(type) {
+    return {
+      testSession: { _id: `ts-${type}`, status: "IN_PROGRESS", mockNumber: 1, totalQuestions: 1, expiresAt: new Date(Date.now() + 20 * 60 * 1000).toISOString() },
+      questions: [{ _id: `sp-${type}`, section: "speaking", type, evaluationType: "subjective", ...SPEAKING[type] }]
+    };
+  }
+
+  it.each(Object.keys(SPEAKING))("%s: once recording starts, Submit is the only control", async (type) => {
+    api.pteCoreMock.start.mockResolvedValue(speakingSession(type));
+    api.submit.mockResolvedValue({ submission: { _id: "s1", score: 50, maxScore: 90, evaluationType: "subjective", evaluationStatus: "COMPLETED" } });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Start Recording" }));
+    const submit = screen.getByRole("button", { name: "Submit for AI Feedback" });
+    await waitFor(() => expect(submit).not.toBeDisabled());
+    expect(screen.queryByRole("button", { name: "Stop Recording" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Start Recording" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Replay Recording" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Re-do" })).not.toBeInTheDocument();
+
+    fireEvent.click(submit);
+    await waitFor(() => expect(api.submit).toHaveBeenCalledTimes(1));
+    expect(api.submit.mock.calls[0][0].get("testSessionId")).toBe(`ts-${type}`);
+  });
+
+  it("submits the take by itself when the answer time runs out", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api.pteCoreMock.start.mockResolvedValue(speakingSession("answer-short-question")); // a 10-second answer
+    api.submit.mockResolvedValue({ submission: { _id: "s1", score: 50, maxScore: 90, evaluationType: "subjective", evaluationStatus: "COMPLETED" } });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Start Recording" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Submit for AI Feedback" })).not.toBeDisabled());
+    await vi.advanceTimersByTimeAsync(11 * 1000);
+    await waitFor(() => expect(api.submit).toHaveBeenCalledTimes(1));
+  });
+
+  it("practice is unchanged: the same task still offers Stop Recording", async () => {
+    api.questions.mockResolvedValue({ questions: [{ _id: "di-practice", section: "speaking", type: "describe-image", evaluationType: "subjective", ...SPEAKING["describe-image"] }] });
+    api.history.mockResolvedValue({ submissions: [] });
+    renderAt("/speaking?type=describe-image", studentAuthUser());
+    const entry = await screen.findByText("Describe Image 1").catch(() => null);
+    if (entry) fireEvent.click(entry);
+    fireEvent.click(await screen.findByRole("button", { name: "Start Recording" }));
+    expect(await screen.findByRole("button", { name: "Stop Recording" })).toBeInTheDocument();
   });
 });

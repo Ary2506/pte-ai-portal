@@ -481,13 +481,12 @@ export default function CoreMock() {
     const canStart = fullAccess && !viewOnly;
     const mocks = plan?.mocks || [];
     return <>{liveRegions}<Page title="PTE Core Mock Tests" subtitle="Five full four-skill PTE Core examinations, each with one overall result.">
-      <div className="mock-card panel">
+      {/* One box: what the mocks are, then the list to start one from. */}
+      <div className="mock-card mock-card--with-list panel">
         <div className="mock-icon-badge"><Trophy size={30}/></div>
         <h2>Full PTE Core Mock Tests</h2>
         <p>{mocks.length || 5} mock tests, each covering Speaking, Listening, Writing and Reading in one timed sitting
-          {plan ? ` (${plan.questionsPerMock ?? plan.maxQuestions} questions each)` : ""}, scored from your actual answers.
-          Each mock always has the same questions, so a re-attempt shows your progress on the same paper, and
-          each mock uses its own questions wherever the question bank has enough.</p>
+          {plan ? ` (${plan.questionsPerMock ?? plan.maxQuestions} questions each)` : ""}, scored from your actual answers.</p>
         <div className="mock-section-chips">
           {SECTION_ORDER.map(s => {
             const Icon = SECTION_ICONS[s];
@@ -510,53 +509,37 @@ export default function CoreMock() {
         )}
         {viewOnly && <p className="mock-locked-note" role="status">Student view is read-only — a mock test cannot be started from here.</p>}
         {planError && <p className="mock-locked-note" role="alert">{planError}</p>}
+        {plan && <div className="mock-card__list">
+          <SectionHeader label="Mock tests" title="Choose a mock test"
+            description="Start any mock. Re-attempting a mock gives you exactly the same questions again."/>
+          <PerformanceTable
+            columns={[
+              { key: "number", label: "Mock", render: m => <b>Mock Test {m.number}</b> },
+              { key: "questions", label: "Questions", align: "right", render: m => <span className="num-mono">
+                  {m.totalQuestions ?? plan.questionsPerMock}</span> },
+              { key: "status", label: "Status", render: m => m.ready
+                  ? (m.attempts ? <span className="exam-mark is-full">Attempted</span> : <span className="muted">Not attempted</span>)
+                  : <span className="exam-mark is-none" title={(m.shortfalls || [])
+                      .map(s => `${s.label} (${SECTION_LABELS[s.section] || s.section}): ${s.available} of ${s.required}`).join("; ")
+                      || "Not enough active questions"}>Not enough questions</span> },
+              { key: "attempts", label: "Attempts", align: "right", render: m => <span className="num-mono">{m.attempts}</span> },
+              { key: "last", label: "Last score", align: "right", render: m => m.lastResult
+                  ? <span className="num-mono">{formatRaw(m.lastResult.totalScore, m.lastResult.totalMaxScore)}</span>
+                  : <span className="muted">—</span> },
+              { key: "action", label: "", align: "right", render: m => (
+                  <Button variant={m.attempts ? "secondary" : "primary"} size="sm" icon={m.attempts ? <RotateCcw/> : <Play/>}
+                    loading={starting === m.number} loadingLabel="Preparing..."
+                    onClick={() => start(m.number)}
+                    disabled={!canStart || !m.ready || (starting !== false && starting !== m.number)}>
+                    {m.attempts ? "Re-attempt" : "Start"}
+                  </Button>
+                ) }
+            ]}
+            rows={mocks.map(m => ({ ...m, id: `mock-${m.number}` }))}
+          />
+        </div>}
         <NavLink className="link mock-card__history" to="/history">See your previous attempts</NavLink>
       </div>
-      {plan && <section className="panel" style={{ maxWidth: 760, margin: "0 auto 24px" }}>
-        <SectionHeader label="Mock tests" title="Choose a mock test"
-          description="Start any mock. Re-attempting a mock gives you exactly the same questions again."/>
-        <PerformanceTable
-          columns={[
-            { key: "number", label: "Mock", render: m => <b>Mock Test {m.number}</b> },
-            { key: "questions", label: "Questions", align: "right", render: m => <span className="num-mono">
-                {m.totalQuestions ?? plan.questionsPerMock}</span> },
-            { key: "status", label: "Status", render: m => m.ready
-                ? (m.attempts ? <span className="exam-mark is-full">Attempted</span> : <span className="muted">Not attempted</span>)
-                : <span className="exam-mark is-none" title={(m.shortfalls || [])
-                    .map(s => `${s.label} (${SECTION_LABELS[s.section] || s.section}): ${s.available} of ${s.required}`).join("; ")
-                    || "Not enough active questions"}>Not enough questions</span> },
-            { key: "attempts", label: "Attempts", align: "right", render: m => <span className="num-mono">{m.attempts}</span> },
-            { key: "last", label: "Last score", align: "right", render: m => m.lastResult
-                ? <span className="num-mono">{formatRaw(m.lastResult.totalScore, m.lastResult.totalMaxScore)}</span>
-                : <span className="muted">—</span> },
-            { key: "action", label: "", align: "right", render: m => (
-                <Button variant={m.attempts ? "secondary" : "primary"} size="sm" icon={m.attempts ? <RotateCcw/> : <Play/>}
-                  loading={starting === m.number} loadingLabel="Preparing..."
-                  onClick={() => start(m.number)}
-                  disabled={!canStart || !m.ready || (starting !== false && starting !== m.number)}>
-                  {m.attempts ? "Re-attempt" : "Start"}
-                </Button>
-              ) }
-          ]}
-          rows={mocks.map(m => ({ ...m, id: `mock-${m.number}` }))}
-        />
-      </section>}
-      {plan && <section className="panel" style={{ maxWidth: 760, margin: "0 auto 40px" }}>
-        <SectionHeader label="Paper" title="What each mock contains"
-          description="Tasks run in this order. Every mock has the same number of questions per task — the upper limit of each range — and its questions never change between attempts."/>
-        <PerformanceTable
-          columns={[
-            { key: "section", label: "Skill", render: r => SECTION_LABELS[r.section] || titleCase(r.section) },
-            { key: "task", label: "Task", render: r => <b>{r.label}</b> },
-            { key: "range", label: "Questions", align: "right", render: r => <span className="num-mono">{r.perMock ?? r.max}</span> },
-            // Informational only — the server decides whether a test can start.
-            { key: "available", label: "Active in bank", align: "right", render: r => r.available < r.min
-                ? <span className="exam-mark is-none num-mono" title={`${r.min - r.available} more active needed`}>{r.available}</span>
-                : <span className="num-mono">{r.available}</span> }
-          ]}
-          rows={plan.plan.map(t => ({ ...t, id: `${t.section}-${t.type}` }))}
-        />
-      </section>}
     </Page></>;
   }
 

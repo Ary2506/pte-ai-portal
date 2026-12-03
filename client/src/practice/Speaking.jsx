@@ -27,6 +27,12 @@ const DEFAULT_SPEAKING_DURATION_LIMIT = 40;
 // touching a record button. Every other speaking task keeps the manual Start/Stop controls.
 const AUTO_RECORD_TYPES = new Set(["repeat-sentence"]);
 
+// Mock test only: one take, as in the real exam. Once the student starts recording there is no
+// Stop, no re-record and no replay — the only action is Submit, which ends the recording and sends
+// it. Reaching the answer time limit submits it by itself, the way Repeat Sentence already does.
+// Practice is unaffected (Start / Stop / Replay / Re-do as before).
+const ONE_TAKE_MOCK_TYPES = new Set(["read-aloud", "describe-image", "answer-short-question", "respond-to-situation"]);
+
 // Practice only. A preparation countdown that starts on its own when the question opens; when it
 // reaches zero the recording starts automatically and runs for its own, separate answer time.
 // The student can still press Start Recording to end preparation early. At the end of the answer
@@ -232,6 +238,10 @@ export default function Speaking({
   // actually being there: without one there is nothing to end, and dropping the record button
   // would leave a question with missing audio impossible to answer at all.
   const autoFlow = AUTO_RECORD_TYPES.has(question?.type) && Boolean(question?.audioUrl);
+  // See ONE_TAKE_MOCK_TYPES.
+  const oneTake = Boolean(testSessionId) && ONE_TAKE_MOCK_TYPES.has(question?.type);
+  // Tasks whose take is sent by Submit while still recording, and by itself at the time limit.
+  const submitsWhileRecording = autoFlow || oneTake;
   // Respond to a Situation in practice: the question audio ending starts the recording.
   const recordAfterAudio = !testSessionId && RECORD_AFTER_AUDIO_TYPES.has(question?.type) && Boolean(question?.audioUrl);
   // Set once the prompt audio has armed the recorder, so replaying the audio (its controls stay
@@ -398,9 +408,9 @@ export default function Speaking({
           elapsed.current += 1;
           setSeconds(elapsed.current);
           if (elapsed.current >= limit) {
-            // Running out of time is the end of an auto-flow attempt, not a pause: the take goes
-            // off for scoring by itself, exactly as it does in the real test.
-            if (autoFlow) autoSubmitRef.current = true;
+            // Running out of time is the end of an auto-flow (or mock one-take) attempt, not a
+            // pause: the take goes off for scoring by itself, exactly as it does in the real test.
+            if (submitsWhileRecording) autoSubmitRef.current = true;
             stop();
           }
         }, 1000);
@@ -527,11 +537,11 @@ export default function Speaking({
     start();
   }
 
-  // Submitting an auto-flow take while it is still being recorded: stop first, then let the effect
-  // below send it once the blob exists. Manual tasks are unchanged — their Submit only ever runs
-  // against a finished recording.
+  // Submitting an auto-flow (or mock one-take) take while it is still being recorded: stop first,
+  // then let the effect below send it once the blob exists. Practice's manual tasks are unchanged —
+  // their Submit only ever runs against a finished recording.
   function submitClicked() {
-    if (autoFlow && recording) {
+    if (submitsWhileRecording && recording) {
       autoSubmitRef.current = true;
       stop();
       return;
@@ -682,6 +692,10 @@ export default function Speaking({
   let stateNote = RECORD_STATES[recordState].note;
   if (autoFlow && recordState === "ready") {
     stateNote = `${stateNote} Recording starts on its own as soon as the audio has finished playing — there is no button to press.`;
+  } else if (oneTake && recordState === "ready") {
+    stateNote = `${stateNote} You get one take: once you start recording it cannot be stopped or redone, only submitted.`;
+  } else if (oneTake && recordState === "recording") {
+    stateNote = `Answer now. Press Submit when you have finished — your answer is submitted automatically after ${limit} seconds.`;
   } else if (autoFlow && recordState === "recording") {
     stateNote = `Repeat the sentence now. Your answer is submitted automatically after ${limit} seconds, or press Submit as soon as you have finished.`;
   } else if (preparing) {
@@ -865,7 +879,8 @@ export default function Speaking({
                 until a take exists, after which submitting it is. The two are never primary at
                 the same time, so there is always exactly one obvious next step. Omitted entirely
                 for an auto-flow task, which has nothing for the student to start or stop. */}
-            {!autoFlow && (
+            {/* A mock one-take shows it only before the take: no Stop and no re-record after. */}
+            {!autoFlow && !(oneTake && (recording || blob)) && (
               <Button
                 variant={blob && !recording ? "secondary" : "primary"}
                 className={recording ? "btn--record is-recording" : "btn--record"}
@@ -876,7 +891,7 @@ export default function Speaking({
                 {recording ? "Stop Recording" : "Start Recording"}
               </Button>
             )}
-            {replayUrl && (
+            {replayUrl && !oneTake && (
               <Button
                 variant="tertiary"
                 icon={<Play/>}
@@ -891,7 +906,7 @@ export default function Speaking({
             <Button
               variant="primary"
               icon={<Sparkles/>}
-              disabled={!blob && !(autoFlow && recording)}
+              disabled={!blob && !(submitsWhileRecording && recording)}
               loading={busy}
               loadingLabel="Evaluating..."
               onClick={submitClicked}

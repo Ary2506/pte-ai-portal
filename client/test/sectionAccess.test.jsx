@@ -19,7 +19,19 @@ vi.mock("../src/api.js", () => ({
       questions: { types: vi.fn(), stats: vi.fn(), list: vi.fn(), get: vi.fn(), create: vi.fn(), update: vi.fn(), setStatus: vi.fn(), remove: vi.fn() }
     },
     dashboard: vi.fn(), plan: vi.fn(), questions: vi.fn(), questionIndex: vi.fn(), history: vi.fn(), submit: vi.fn(), retryEvaluation: vi.fn(),
-    testSessions: { start: vi.fn(), get: vi.fn(), complete: vi.fn(), list: vi.fn(), active: vi.fn() }
+    testSessions: { start: vi.fn(), get: vi.fn(), complete: vi.fn(), list: vi.fn(), active: vi.fn() },
+    // The PTE Core mock at /mock: five ready mocks, nothing in progress.
+    pteCoreMock: {
+      plan: vi.fn(() => Promise.resolve({
+      sections: ["speaking", "listening", "writing", "reading"],
+      plan: [{ section: "reading", type: "mcq-single", label: "Multiple Choice, Single Answer", min: 1, max: 1, perMock: 1, available: 10 }],
+      mocks: [1, 2, 3, 4, 5].map(number => ({ number, built: true, ready: true, totalQuestions: 1, shortfalls: [], attempts: 0, lastResult: null })),
+      questionsPerMock: 1, shortfalls: [], shortfallOverride: false, ready: true,
+      minQuestions: 1, maxQuestions: 1, minDurationMinutes: 2, maxDurationMinutes: 2
+    })),
+      active: vi.fn(() => Promise.resolve({ testSession: null })),
+      start: vi.fn(), complete: vi.fn(), result: vi.fn()
+    }
   },
   forceLogout: vi.fn()
 }));
@@ -164,18 +176,20 @@ describe("section pages — locked by URL too", () => {
 });
 
 describe("mock tests — disabled on a partial plan", () => {
-  it("disables Start and names what is missing", async () => {
+  it("disables every mock's Start and names what is missing", async () => {
     renderAt("/mock", READING_LAPSED);
-    const start = await screen.findByRole("button", { name: "Start Mock Test" });
-    expect(start).toBeDisabled();
+    const starts = await screen.findAllByRole("button", { name: "Start" });
+    expect(starts).toHaveLength(5);
+    for (const start of starts) expect(start).toBeDisabled();
     expect(screen.getByText(/Mock tests need all four sections active/)).toHaveTextContent(/Reading \(expired/);
-    fireEvent.click(start);
-    expect(api.testSessions.start).not.toHaveBeenCalled();
+    fireEvent.click(starts[0]);
+    expect(api.pteCoreMock.start).not.toHaveBeenCalled();
   });
 
   it("stays available on a full plan", async () => {
     renderAt("/mock", student(["speaking", "writing", "reading", "listening"].map(s => row(s, "ACTIVE"))));
-    expect(await screen.findByRole("button", { name: "Start Mock Test" })).not.toBeDisabled();
+    const starts = await screen.findAllByRole("button", { name: "Start" });
+    for (const start of starts) expect(start).not.toBeDisabled();
   });
 });
 
