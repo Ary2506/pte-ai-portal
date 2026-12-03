@@ -15,7 +15,9 @@ import DashboardPage from "./pages/Dashboard.jsx";
 // Loaded on demand. These routes are never part of the first paint -- a student lands on
 // the dashboard, and Admin in particular is code a student never runs at all. Splitting them
 // keeps the initial bundle to what the first screen actually needs.
-const MockPage = React.lazy(() => import("./pages/Mock.jsx"));
+// /mock opens the PTE Core Mock Test. The original mock page (pages/Mock.jsx) is retired: no longer
+// routed, kept only because CoreMock.jsx reuses its timer, question overview and confirm dialog.
+const MockPage = React.lazy(() => import("./pages/CoreMock.jsx"));
 const HistoryPage = React.lazy(() => import("./pages/History.jsx"));
 const ProgressPage = React.lazy(() => import("./pages/Progress.jsx"));
 const StudyPlanPage = React.lazy(() => import("./pages/StudyPlan.jsx"));

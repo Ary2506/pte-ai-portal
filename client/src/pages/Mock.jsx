@@ -34,7 +34,9 @@ function formatMMSS(ms) {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-function MockTimer({ remainingMs }) {
+// MockTimer, MockQuestionNav and ConfirmDialog are exported (unchanged) for the PTE Core Mock Test
+// page (CoreMock.jsx), which reuses them. This page itself is no longer routed.
+export function MockTimer({ remainingMs }) {
   const low = remainingMs !== null && remainingMs <= 2 * 60 * 1000;
   return <div className={low ? "mock-timer low" : "mock-timer"}>
     <Clock3 size={16} />
@@ -42,7 +44,7 @@ function MockTimer({ remainingMs }) {
   </div>;
 }
 
-function MockQuestionNav({ questions, idx, answered, saved, onJump }) {
+export function MockQuestionNav({ questions, idx, answered, saved, onJump }) {
   // Grouped by section, keeping each question's position in the WHOLE test as its number, so the
   // overview and the "Question 34 of 80" readout always agree. A flat strip of eighty numbers was
   // readable at four and is a wall at eighty.
@@ -84,7 +86,7 @@ function MockQuestionNav({ questions, idx, answered, saved, onJump }) {
   </aside>;
 }
 
-function ConfirmDialog({ open, title, message, confirmLabel, busy, onConfirm, onCancel }) {
+export function ConfirmDialog({ open, title, message, confirmLabel, busy, onConfirm, onCancel }) {
   useEffect(() => {
     if (!open) return;
     function onKey(e) { if (e.key === "Escape") onCancel(); }

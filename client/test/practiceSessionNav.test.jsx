@@ -1,6 +1,6 @@
 import React from "react";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import App from "../src/App.jsx";
 import { api } from "../src/api.js";
@@ -15,7 +15,19 @@ vi.mock("../src/api.js", () => ({
       questions: { types: vi.fn(), stats: vi.fn(), list: vi.fn(), get: vi.fn(), create: vi.fn(), update: vi.fn(), setStatus: vi.fn(), remove: vi.fn() }
     },
     dashboard: vi.fn(), plan: vi.fn(), questions: vi.fn(), questionIndex: vi.fn(() => Promise.resolve({ questions: [] })), history: vi.fn(), submit: vi.fn(), retryEvaluation: vi.fn(),
-    testSessions: { start: vi.fn(), get: vi.fn(), complete: vi.fn(), list: vi.fn() }
+    testSessions: { start: vi.fn(), get: vi.fn(), complete: vi.fn(), list: vi.fn() },
+    // The PTE Core mock at /mock: five ready mocks, nothing in progress.
+    pteCoreMock: {
+      plan: vi.fn(() => Promise.resolve({
+      sections: ["speaking", "listening", "writing", "reading"],
+      plan: [{ section: "reading", type: "mcq-single", label: "Multiple Choice, Single Answer", min: 1, max: 1, perMock: 1, available: 10 }],
+      mocks: [1, 2, 3, 4, 5].map(number => ({ number, built: true, ready: true, totalQuestions: 1, shortfalls: [], attempts: 0, lastResult: null })),
+      questionsPerMock: 1, shortfalls: [], shortfallOverride: false, ready: true,
+      minQuestions: 1, maxQuestions: 1, minDurationMinutes: 2, maxDurationMinutes: 2
+    })),
+      active: vi.fn(() => Promise.resolve({ testSession: null })),
+      start: vi.fn(), complete: vi.fn(), result: vi.fn()
+    }
   }
 }));
 
@@ -294,14 +306,15 @@ describe("Speaking task media rendering (Phase 19, Part 2/9)", () => {
 describe("Mock timer never displays a negative time", () => {
   it("never shows a negative countdown — it clamps at zero, then immediately switches to a dedicated Time's Up state rather than lingering on 00:00 or going negative", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    api.testSessions.start.mockResolvedValue({
-      testSession: { _id: "ts1", status: "IN_PROGRESS", totalQuestions: 1, expiresAt: new Date(Date.now() + 1000).toISOString() },
+    api.pteCoreMock.start.mockResolvedValue({
+      testSession: { _id: "ts1", status: "IN_PROGRESS", mockNumber: 1, totalQuestions: 1, expiresAt: new Date(Date.now() + 1000).toISOString() },
       questions: [{ _id: "q1", section: "reading", type: "mcq-single", title: "Q", prompt: "P", options: ["A", "B"] }]
     });
-    api.testSessions.complete.mockReturnValue(new Promise(() => {})); // never resolves — isolates the display from the completion race
+    api.pteCoreMock.complete.mockReturnValue(new Promise(() => {})); // never resolves — isolates the display from the completion race
     renderAt("/mock", studentAuthUser());
 
-    fireEvent.click(await screen.findByText("Start Mock Test"));
+    const mockRow = (await screen.findByText("Mock Test 1")).closest("tr");
+    fireEvent.click(within(mockRow).getByRole("button", { name: "Start" }));
     await screen.findByText("00:01");
     expect(screen.queryByText(/^-/)).not.toBeInTheDocument();
 

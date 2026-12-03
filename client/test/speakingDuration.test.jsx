@@ -74,13 +74,16 @@ describe("Speaking duration cap — per-type limits", () => {
     expect(document.querySelector(".speaking-duration-cap")).toHaveTextContent("Limit 00:40");
   });
 
-  it("shows the 40s limit for Read Aloud", async () => {
+  // Read Aloud and Describe Image practice open on a 30s preparation countdown, followed by a
+  // separate 30s answer time (see PREP_TIMED_TASKS in Speaking.jsx).
+  it("opens Read Aloud on its 30s preparation countdown", async () => {
     api.questions.mockResolvedValue({ questions: [speakingQuestion("read-aloud", "Read Aloud")] });
     renderAt("/speaking?type=read-aloud", studentAuthUser());
     await screen.findByText("Record your answer");
-    expect(document.querySelector(".speaking-duration-cap")).toHaveTextContent("Limit 00:40");
-    // The limit is shown once, above the task; the recording box carries only its state label.
-    expect(document.querySelector(".record-box")).not.toHaveTextContent(/Limit|\d\d:\d\d/);
+    expect(document.querySelector(".speaking-duration-cap")).toHaveTextContent("Preparation 00:30");
+    // Two timers in two places: preparation above the task, answer time in the recording box.
+    expect(document.querySelector(".speaking-duration-cap")).not.toHaveTextContent(/Answer time/);
+    expect(document.querySelector(".record-box__answer-timer")).toHaveTextContent("Answer time 00:30");
   });
 
   it("shows the 30s limit for Repeat Sentence", async () => {
@@ -90,11 +93,11 @@ describe("Speaking duration cap — per-type limits", () => {
     expect(document.querySelector(".speaking-duration-cap")).toHaveTextContent("Limit 00:30");
   });
 
-  it("shows the 40s limit for Describe Image", async () => {
+  it("opens Describe Image on its 30s preparation countdown", async () => {
     api.questions.mockResolvedValue({ questions: [speakingQuestion("describe-image", "Describe Image")] });
     renderAt("/speaking?type=describe-image", studentAuthUser());
     await screen.findByText("Record your answer");
-    expect(document.querySelector(".speaking-duration-cap")).toHaveTextContent("Limit 00:40");
+    expect(document.querySelector(".speaking-duration-cap")).toHaveTextContent("Preparation 00:30");
   });
 
   it("shows the 10s limit for Answer Short Question", async () => {

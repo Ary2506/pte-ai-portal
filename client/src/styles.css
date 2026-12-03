@@ -1743,6 +1743,10 @@ html[data-theme="dark"] button:not(.btn):active{color:inherit}
 .mock-card .btn{display:flex;margin:4px auto 0;min-width:220px}
 .mock-card__history{display:block;margin-top:14px;font-size:var(--text-sm);text-align:center;color:var(--muted)}
 .mock-card__history:hover{color:var(--blue)}
+/* The mock list inside the start card: wider card, left-aligned table, compact row buttons. */
+.mock-card--with-list{max-width:760px}
+.mock-card__list{text-align:left;margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}
+.mock-card .mock-card__list .btn{display:inline-flex;margin:0;min-width:0}
 
 /* --- App footer (every signed-in page) -------------------------------------
    Mirrors the landing page's footer so the product closes the same way on both

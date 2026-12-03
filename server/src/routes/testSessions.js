@@ -49,7 +49,8 @@ export function markForSubmission(submission) {
 const STUDENT_SAFE_FIELDS = "-answer -explanation";
 
 /** Total clock for a mock, from the number of questions it actually ended up with. */
-function mockDurationMs(questionCount) {
+// Exported (unchanged) so the PTE Core Mock (routes/pteCoreMock.js) uses the same clock rule.
+export function mockDurationMs(questionCount) {
   const minutes = config.mockTestDurationMinutes || questionCount * config.mockMinutesPerQuestion;
   return Math.round(minutes) * 60 * 1000;
 }
