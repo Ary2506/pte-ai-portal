@@ -1,4 +1,4 @@
-import React, { useEffect, useState, Fragment } from "react";
+import React, { useEffect, useRef, useState, Fragment } from "react";
 import { CheckCircle2, Eye, EyeOff, FileText, RefreshCw, RotateCcw, Save, X } from "lucide-react";
 import { api } from "./api.js";
 import { useToast } from "./components/toast.jsx";
@@ -9,6 +9,7 @@ import { audioUrl } from "./practice/listeningData/shared.js";
 import { mediaUrl } from "./mediaUrl.js";
 import { localTranscriptFor, TRANSCRIPT_IS_ANSWER } from "./practice/listeningData/localTranscripts.js";
 import BlankSelect from "./practice/BlankSelect.jsx";
+import { useMockNext } from "./practice/mockTimers.js";
 import summarizeSpokenTextContent from "../content/listening/summarize-spoken-text/summarize_spoken_text.json";
 
 const LOCAL_SUMMARIZE_SPOKEN_TEXT = Array.isArray(summarizeSpokenTextContent) ? summarizeSpokenTextContent : [];
@@ -487,7 +488,56 @@ function DragFillBlanks({ passage, options, placement, setPlacement, disabled, c
   </div>;
 }
 
-export function ReadingTask({ question, testSessionId, onAnswered, existingResult, savedDraft, onSaveDraft }) {
+/**
+ * PTE Core Mock Test only (pages/CoreMock.jsx), when a Reading or Listening timer runs out or the test
+ * is finished: a SAVED draft (a question not on screen) as the submission its task's own Submit
+ * button would send, or null when the draft is not a complete answer. "Complete" is each task's own
+ * canSubmit rule (ReadingTask / ListeningTask below, Writing's submit()); the fields are the ones
+ * their submit() sends. Nothing is sent here — the caller submits through the same api.submit().
+ */
+export function mockDraftSubmission(question, answer, testSessionId) {
+  if (!question?._id || !testSessionId || answer === undefined || answer === null) return null;
+  const { section, type } = question;
+  const filled = value => value !== null && value !== undefined;
+  let complete = false;
+  let transcript = null;
+  if (section === "reading") {
+    if (type === "reorder") complete = Array.isArray(answer) && answer.length > 0;
+    else if (type === "mcq-multiple") complete = Array.isArray(answer) && answer.length > 0;
+    else if (type === "fib-dropdown") complete = Array.isArray(answer) && answer.length > 0 && answer.every(filled);
+    else if (type === "fill-blanks-dragdrop") complete = Array.isArray(answer) && answer.length > 0 && answer.every(filled);
+    else complete = answer !== "";
+  } else if (section === "writing") {
+    // As Writing's own Submit: some text, within the task's character cap; sent with its transcript.
+    const limit = TASK_CHAR_LIMITS[type] ?? null;
+    complete = typeof answer === "string" && answer.trim() !== "" && (limit === null || countCharacters(answer) <= limit);
+    if (complete) transcript = answer;
+  } else if (section === "listening") {
+    if (type === "fill-blanks-typed") complete = Array.isArray(answer) && answer.length > 0 && answer.every(value => typeof value === "string" && value.trim());
+    else if (["mcq-single", "select-missing-word"].includes(type)) complete = answer !== "";
+    else if (["mcq-multiple", "highlight-incorrect-words"].includes(type)) complete = Array.isArray(answer) && answer.length > 0;
+    else {
+      // Free text (Summarize Spoken Text, Write From Dictation): sent with its transcript, as submit() does.
+      complete = typeof answer === "string" && answer.trim() !== "";
+      if (complete) transcript = answer;
+    }
+  }
+  if (!complete) return null;
+  const form = new FormData();
+  form.append("section", section);
+  form.append("type", type);
+  form.append("answer", JSON.stringify(answer));
+  if (transcript !== null) form.append("transcript", transcript);
+  form.append("questionId", question._id);
+  form.append("testSessionId", testSessionId);
+  return form;
+}
+
+// `mockNextRef` (PTE Core Mock Test only, pages/CoreMock.jsx): what the mock's Next button does
+// first — submit a complete answer, keep a partly completed one as a saved draft, and pass over an
+// untouched question without sending anything.
+// `mockLocked` (PTE Core Mock Test only): the section's time is over — the question is read-only.
+export function ReadingTask({ question, testSessionId, onAnswered, existingResult, savedDraft, onSaveDraft, mockNextRef, mockLocked = false }) {
   const [choice, setChoice] = useState("");
   const [multi, setMulti] = useState([]);
   // Seeded from the question itself, not null. The effect below re-seeds it on every question
@@ -495,6 +545,12 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
   // during that render — starting at null threw there and took the whole reading task down, so
   // no re-order question ever rendered. Harmless for the other types, which ignore `order`.
   const [order, setOrder] = useState(() => (question?.options || []).map((_, i) => i));
+  // Whether the student has arranged the paragraphs (or a saved/submitted order was restored). The
+  // starting order always counts as complete, so without this the mock's Next would submit an
+  // order the student never chose.
+  const [orderTouched, setOrderTouched] = useState(false);
+  const mockNextAction = useRef(null);
+  useMockNext(mockNextRef, () => (mockNextAction.current ? mockNextAction.current() : true));
   const [dragPlacement, setDragPlacement] = useState(null);
   // One chosen option index per blank, in passage order; null until the student picks.
   const [dropdownValues, setDropdownValues] = useState([]);
@@ -532,6 +588,7 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
     setChoice(seeded && !isReorderQ && !isMultiQ && !isDragFillQ && submittedAnswer !== undefined ? submittedAnswer : "");
     setMulti(seeded && isMultiQ && Array.isArray(submittedAnswer) ? submittedAnswer : []);
     setOrder(isReorderQ ? (seeded && Array.isArray(submittedAnswer) ? submittedAnswer : (question.options || []).map((_, i) => i)) : null);
+    setOrderTouched(Boolean(isReorderQ && seeded && Array.isArray(submittedAnswer)));
     setDragPlacement(isDragFillQ ? (seeded && Array.isArray(submittedAnswer) ? submittedAnswer : Array(blankCount).fill(null)) : null);
     const dropdownCount = (question?.content || []).filter(part => part?.type === "blank").length;
     setDropdownValues(seeded && Array.isArray(submittedAnswer) && dropdownCount
@@ -543,6 +600,8 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
   }, [question?._id]);
 
   if (!question) return <div className="panel task-main narrow"><Empty text="No reading question is available in the library for this task yet." /></div>;
+  // Inputs are locked once the answer is submitted, or (mock only) once the section's time is over.
+  const locked = Boolean(result) || mockLocked;
   const isReorder = question.type === "reorder";
   const isMulti = question.type === "mcq-multiple";
   const isDragFill = question.type === "fill-blanks-dragdrop";
@@ -563,6 +622,7 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
     setChoice("");
     setMulti([]);
     setOrder(isReorderQ ? (question.options || []).map((_, i) => i) : null);
+    setOrderTouched(false);
     setDragPlacement(isDragFillQ ? Array(blankCount).fill(null) : null);
     // Counted from `content`, so the array keeps its length and every dropdown returns to the
     // unchosen placeholder. Clearing it to [] instead would leave the selects rendering their
@@ -584,6 +644,7 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
     toast.success("Answer saved. You can change it until you submit.");
   }
 
+  // Resolves true once the answer is submitted, false otherwise (callers that ignore it are unchanged).
   async function submit() {
     setBusy(true);
     const f = new FormData();
@@ -599,13 +660,30 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
       // A mock shows nothing else on submit — no score, no verdict — so without this the only
       // signal is the button quietly disappearing.
       if (testSessionId) toast.success("Question submitted.");
-    } catch (e) { toast.error(e.message); } finally { setBusy(false); }
+      return true;
+    } catch (e) { toast.error(e.message); return false; } finally { setBusy(false); }
   }
 
   const canSubmit = isReorder ? !!order : isMulti ? multi.length > 0
     : isDropdownBlanks ? dropdownValues.length > 0 && dropdownValues.every(v => v !== null && v !== undefined)
     : isDragFill ? !!dragPlacement && dragPlacement.every(v => v !== null && v !== undefined)
     : choice !== "";
+
+  // The mock's Next button (see mockNextRef above). Only moves on once a submit has gone through.
+  mockNextAction.current = async () => {
+    if (result || mockLocked) return true; // submitted, or time over (read-only): just move on
+    if (busy) return "busy"; // a submit is already on its way (Finish Test waits for it)
+    const attempted = isReorder ? orderTouched
+      : isMulti ? multi.length > 0
+      : isDropdownBlanks ? dropdownValues.some(v => v !== null && v !== undefined)
+      : isDragFill ? (dragPlacement || []).some(v => v !== null && v !== undefined)
+      : choice !== "";
+    if (!attempted) return true;
+    if (canSubmit) return submit();
+    // Partly answered (some blanks still empty): kept as a saved draft, exactly like Save.
+    onSaveDraft?.({ answer: currentAnswer() });
+    return true;
+  };
 
   return <div className="task-layout">
     <section className="panel task-main">
@@ -618,16 +696,16 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
     {question.passage && !isDragFill && !isDropdownBlanks && <div className="passage">{question.passage}</div>}
     {isDropdownBlanks
       ? <DropdownBlanks content={question.content} values={dropdownValues} setValues={setDropdownValues}
-          disabled={!!result} correctIndexes={revealCorrectness ? result?.feedback?.correctIndexes : undefined} />
+          disabled={locked} correctIndexes={revealCorrectness ? result?.feedback?.correctIndexes : undefined} />
       : isReorder
-      ? <ReorderList options={question.options} order={order} setOrder={setOrder} disabled={!!result} />
+      ? <ReorderList options={question.options} order={order} setOrder={next => { setOrderTouched(true); setOrder(next); }} disabled={locked} />
       : isMulti
-      ? <MultiChoiceOptions options={question.options} selected={multi} toggle={toggleMulti} disabled={!!result} />
+      ? <MultiChoiceOptions options={question.options} selected={multi} toggle={toggleMulti} disabled={locked} />
       : isDragFill
-      ? (dragPlacement && <DragFillBlanks passage={question.passage} options={question.options} placement={dragPlacement} setPlacement={setDragPlacement} disabled={!!result}
+      ? (dragPlacement && <DragFillBlanks passage={question.passage} options={question.options} placement={dragPlacement} setPlacement={setDragPlacement} disabled={locked}
           correctWords={revealCorrectness ? dragFillCorrectWords : null} showAnswer={showAnswer} wrongOnly={wrongOnly} />)
       : <div className="options">{(question.options || []).map((x, i) => <label className={String(choice) === String(i) ? "option selected" : "option"} key={i}>
-          <input type="radio" checked={String(choice) === String(i)} onChange={() => setChoice(i)} disabled={!!result} />{x}
+          <input type="radio" checked={String(choice) === String(i)} onChange={() => setChoice(i)} disabled={locked} />{x}
         </label>)}</div>}
     {/* A mock withholds the verdict: the score, the correct answer and whether this was right
         are all shown on the results screen once the whole test is finished. Standalone practice
@@ -638,8 +716,8 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
         Test's timed, one-attempt-per-question flow is gated on testSessionId). */}
     <div className="task-actions">
       {!testSessionId && <Button variant="secondary" icon={<RotateCcw/>} onClick={resetQuestion} disabled={busy}>Re-do</Button>}
-      {!result && onSaveDraft && <Button variant="secondary" icon={<Save/>} onClick={saveDraft} disabled={!canSubmit || busy}>Save</Button>}
-      {!result && <Button variant="primary" onClick={submit}
+      {!locked && onSaveDraft && <Button variant="secondary" icon={<Save/>} onClick={saveDraft} disabled={!canSubmit || busy}>Save</Button>}
+      {!locked && <Button variant="primary" onClick={submit}
         loading={busy} loadingLabel="Submitting..." disabled={!canSubmit}>Submit Answer</Button>}
     </div>
     {/* Drag & Drop only, and only once this question has actually been scored (dragFillCorrectWords
@@ -667,7 +745,11 @@ export function ReadingTask({ question, testSessionId, onAnswered, existingResul
   </div>;
 }
 
-export function ListeningTask({ question, testSessionId, onAnswered, existingResult, savedDraft, onSaveDraft }) {
+// `mockNextRef`: as for ReadingTask — the PTE Core Mock Test's Next button submits a complete
+// answer first, keeps a partly completed one as a saved draft, and sends nothing for an untouched one.
+export function ListeningTask({ question, testSessionId, onAnswered, existingResult, savedDraft, onSaveDraft, mockNextRef, mockLocked = false }) {
+  const mockNextAction = useRef(null);
+  useMockNext(mockNextRef, () => (mockNextAction.current ? mockNextAction.current() : true));
   const [choice, setChoice] = useState("");
   const [multi, setMulti] = useState([]);
   const [blankValues, setBlankValues] = useState([]);
@@ -711,6 +793,8 @@ export function ListeningTask({ question, testSessionId, onAnswered, existingRes
   // Keyed on the type alone. It used to also require localBlankAnswers to be a populated array,
   // which silently stopped matching once the answer key was removed from what the browser is
   // sent — leaving these questions rendering as one free-text box instead of a field per blank.
+  // Inputs are locked once the answer is submitted, or (mock only) once this question's time is over.
+  const locked = Boolean(result) || mockLocked;
   const isTypedBlanks = question.type === "fill-blanks-typed";
   const isChoice = ["mcq-single", "select-missing-word"].includes(question.type);
   const isHighlight = question.type === "highlight-incorrect-words";
@@ -780,7 +864,7 @@ export function ListeningTask({ question, testSessionId, onAnswered, existingRes
         setResult(localResult);
         onAnswered?.(localResult);
         persistLocalResult(localResult, isChoice ? choice : isMulti ? multi : text);
-        return;
+        return true;
       }
     }
     setBusy(true);
@@ -799,7 +883,8 @@ export function ListeningTask({ question, testSessionId, onAnswered, existingRes
       // A mock shows nothing else on submit — no score, no verdict — so without this the only
       // signal is the button quietly disappearing.
       if (testSessionId) toast.success("Question submitted.");
-    } catch (e) { toast.error(e.message); } finally { setBusy(false); }
+      return true;
+    } catch (e) { toast.error(e.message); return false; } finally { setBusy(false); }
   }
 
   function currentAnswer() {
@@ -848,6 +933,19 @@ export function ListeningTask({ question, testSessionId, onAnswered, existingRes
   const canSubmit = isTypedBlanks ? blankValues.length > 0 && blankValues.every(value => value.trim())
     : isChoice ? choice !== "" : isMulti ? multi.length > 0 : !!text.trim();
 
+  // The mock's Next button (see mockNextRef above). Only moves on once a submit has gone through.
+  mockNextAction.current = async () => {
+    if (result || mockLocked) return true; // submitted, or time over (read-only): just move on
+    if (busy) return "busy"; // a submit is already on its way (Finish Test waits for it)
+    const attempted = isTypedBlanks ? blankValues.some(value => typeof value === "string" && value.trim())
+      : isChoice ? choice !== "" : isMulti ? multi.length > 0 : !!text.trim();
+    if (!attempted) return true;
+    if (canSubmit) return submit();
+    // Partly answered (some blanks still empty): kept as a saved draft, exactly like Save.
+    onSaveDraft?.({ answer: currentAnswer() });
+    return true;
+  };
+
   return <div className="task-layout">
     <section className="panel task-main">
     <div className="task-meta"><span className="chip">Listening</span><span>Audio practice</span></div>
@@ -868,21 +966,21 @@ export function ListeningTask({ question, testSessionId, onAnswered, existingRes
         the audio — ReadingTask has always shown its passage; this was the one place Listening
         never did. Harmless no-op for every other listening type, which never sets a passage. */}
     {isTypedBlanks
-      ? <ListeningFillBlanks passage={question.passage} values={blankValues} setValues={setBlankValues} disabled={!!result} maxLength={BLANK_CHAR_LIMITS[question.type] ?? BLANK_MAX_LENGTH} />
+      ? <ListeningFillBlanks passage={question.passage} values={blankValues} setValues={setBlankValues} disabled={locked} maxLength={BLANK_CHAR_LIMITS[question.type] ?? BLANK_MAX_LENGTH} />
       : question.passage && <div className="passage">{question.passage}</div>}
     {isTypedBlanks ? null : isChoice
       ? <div className="options">{(question.options || []).map((x, i) => <label className={String(choice) === String(i) ? "option selected" : "option"} key={i}>
-          <input type="radio" checked={String(choice) === String(i)} onChange={() => setChoice(i)} disabled={!!result} />{x}
+          <input type="radio" checked={String(choice) === String(i)} onChange={() => setChoice(i)} disabled={locked} />{x}
         </label>)}</div>
       : isHighlight
       ? (Array.isArray(question.passageSegments)
-          ? <HighlightWordsPassage segments={question.passageSegments} selected={multi} toggle={toggleMulti} disabled={!!result} showAnswer={showAnswer} corrections={highlightCorrections} answerIndexes={highlightAnswerIndexes} revealCorrectness={revealCorrectness} />
-          : <HighlightWords options={question.options} selected={multi} toggle={toggleMulti} disabled={!!result} />)
+          ? <HighlightWordsPassage segments={question.passageSegments} selected={multi} toggle={toggleMulti} disabled={locked} showAnswer={showAnswer} corrections={highlightCorrections} answerIndexes={highlightAnswerIndexes} revealCorrectness={revealCorrectness} />
+          : <HighlightWords options={question.options} selected={multi} toggle={toggleMulti} disabled={locked} />)
       : isMulti
-      ? <MultiChoiceOptions options={question.options} selected={multi} toggle={toggleMulti} disabled={!!result} />
+      ? <MultiChoiceOptions options={question.options} selected={multi} toggle={toggleMulti} disabled={locked} />
       : <div className="typed-answer">
           <textarea className="answer-area compact" value={text} onChange={e => changeText(e.target.value)}
-            placeholder="Type your response..." disabled={!!result} maxLength={ANSWER_MAX_LENGTH}/>
+            placeholder="Type your response..." disabled={locked} maxLength={ANSWER_MAX_LENGTH}/>
           {charLimit !== null && !result && (
             <p className={charCount >= charLimit ? "typed-answer__count is-full" : "typed-answer__count"}>
               {/* Write From Dictation only: a live word count, counted the way Email Writing counts.
@@ -901,8 +999,8 @@ export function ListeningTask({ question, testSessionId, onAnswered, existingRes
       : <Result result={result} onRetry={retry} retrying={retrying} />)}
     <div className="task-actions">
       {!testSessionId && <Button variant="secondary" icon={<RotateCcw/>} onClick={resetQuestion} disabled={busy || retrying}>Re-do</Button>}
-      {!result && onSaveDraft && <Button variant="secondary" icon={<Save/>} onClick={saveDraft} disabled={!canSubmit || busy}>Save</Button>}
-      {!result && <Button variant="primary" onClick={submit}
+      {!locked && onSaveDraft && <Button variant="secondary" icon={<Save/>} onClick={saveDraft} disabled={!canSubmit || busy}>Save</Button>}
+      {!locked && <Button variant="primary" onClick={submit}
         loading={busy} loadingLabel="Evaluating..." disabled={!canSubmit}>Submit</Button>}
     </div>
     {answerText && revealCorrectness && <>

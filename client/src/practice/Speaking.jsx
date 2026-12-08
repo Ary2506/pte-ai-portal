@@ -9,6 +9,9 @@ import TaskTips, { AI_SCORING_NOTE } from "./TaskTips.jsx";
 import MyRecordings from "./MyRecordings.jsx";
 import { mediaUrl } from "../mediaUrl.js";
 import { recordedPeakLevel, rmsOf, SILENT_RECORDING_PEAK } from "./voiceActivity.js";
+import {
+  MOCK_SPEAKING_ANSWER_SECONDS, MOCK_SPEAKING_PREP_SECONDS, readQuestionTimer, useMockNext, writeQuestionTimer
+} from "./mockTimers.js";
 
 const SPEAKING_DURATION_LIMITS = {
   "read-aloud": 40,
@@ -145,6 +148,15 @@ export default function Speaking({
   testSessionId,
   onAnswered,
   existingResult,
+  // PTE Core Mock Test only (pages/CoreMock.jsx). `timedMock` turns on the strict timed flow below;
+  // `onTimedComplete` is told when this question's time is over (answer submitted, or none given);
+  // `mockNextRef` receives what the mock's Next button must do first.
+  timedMock = false,
+  onTimedComplete,
+  mockNextRef,
+  // Told (questionId, allowed) whether the mock's Next button may be used right now: only while
+  // recording is actually running, or to resend a recording whose submit failed.
+  onMockNextAllowed,
 }) {
   const [recording, setRecording] = useState(false);
   const [seconds, setSeconds] = useState(0);
@@ -229,17 +241,46 @@ export default function Speaking({
   // Set by the question audio ending, so start() gives an earphone a moment to switch from
   // speaker to microphone — the same settle Repeat Sentence's automatic start already uses.
   const settleBeforeStartRef = useRef(false);
-  const limit = prepTiming
+  // PTE Core Mock Test's strict timing, for every speaking question: 30 seconds to prepare (after
+  // the prompt audio, where there is one), then 30 seconds of recording, then the answer is
+  // submitted by itself. No early start, stop or submit. Driven by stored deadlines (mockTimers.js)
+  // so a refresh resumes the time that is left instead of restarting it.
+  const mockTimed = Boolean(testSessionId && timedMock);
+  const limit = mockTimed
+    ? MOCK_SPEAKING_ANSWER_SECONDS
+    : prepTiming
     ? prepTiming.answerSeconds
     : SPEAKING_DURATION_LIMITS[question?.type] || DEFAULT_SPEAKING_DURATION_LIMIT;
+  // "listen" (waiting for the prompt audio), "prep", "record" or "done"; null outside the timed mock.
+  const [mockPhase, setMockPhase] = useState(() => (mockTimed ? (existingResult ? "done" : null) : null));
+  // Whole seconds left in the current phase.
+  const [mockLeft, setMockLeft] = useState(null);
+  // This question's time is over and has been dealt with — set once, so it is never done twice.
+  const mockFinishedRef = useRef(false);
+  // Recording for the answer window has been asked for (at most once per mount).
+  const mockRecordRequestedRef = useRef(false);
+  const finishMockRef = useRef(null);
+  // Set from the moment the recording is being stopped for submission (by the timer or by Next)
+  // until that submit has succeeded, failed, or the question was left unanswered. While set, Next
+  // cannot run, so a finish can never start twice or be left behind half done.
+  const [mockFinishing, setMockFinishing] = useState(false);
+  const mockFinishingRef = useRef(false);
+  // Display only: the student ended the recording early with Next (the chip then reads
+  // "Submitting…" rather than "Time's up" while that finish is in progress).
+  const [mockEndedEarly, setMockEndedEarly] = useState(false);
+  // Resolves the recording finalized by the recorder's onstop, for a Next that is waiting on it.
+  const blobWaiterRef = useRef(null);
   // Repeat Sentence (see AUTO_RECORD_TYPES) drives itself: the prompt audio ending arms the
   // recorder, and the take is submitted either when the limit runs out or when the student says
   // they are done — so it shows no Start/Stop Recording button at all. Conditional on the clip
   // actually being there: without one there is nothing to end, and dropping the record button
   // would leave a question with missing audio impossible to answer at all.
-  const autoFlow = AUTO_RECORD_TYPES.has(question?.type) && Boolean(question?.audioUrl);
-  // See ONE_TAKE_MOCK_TYPES.
-  const oneTake = Boolean(testSessionId) && ONE_TAKE_MOCK_TYPES.has(question?.type);
+  // Not in the timed mock, where the preparation and answer timers below decide when to record.
+  const autoFlow = !mockTimed && AUTO_RECORD_TYPES.has(question?.type) && Boolean(question?.audioUrl);
+  // See ONE_TAKE_MOCK_TYPES. Mock questions outside the timed PTE Core flow only: the timed flow
+  // (mockTimed) is already one take, with its own fixed preparation and recording times and no
+  // Start / Stop / Submit buttons at all.
+  const oneTake = Boolean(testSessionId) && !mockTimed && ONE_TAKE_MOCK_TYPES.has(question?.type);
   // Tasks whose take is sent by Submit while still recording, and by itself at the time limit.
   const submitsWhileRecording = autoFlow || oneTake;
   // Respond to a Situation in practice: the question audio ending starts the recording.
@@ -356,6 +397,8 @@ export default function Speaking({
     // mediaDevices is absent on any non-secure origin, which is the usual way this is hit.
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
       toast.error("Recording is not supported in this browser. Try Chrome, Edge or Safari over https.");
+      // Timed mock: nothing can be recorded, so the answer time ends now instead of waiting.
+      endMockAnswerWindowNow();
       return;
     }
     navigator.mediaDevices
@@ -397,17 +440,29 @@ export default function Speaking({
             // Without the codecs parameter: browsers report "audio/webm;codecs=opus" (Chrome) or
             // "audio/mp4;codecs=..." (Safari), and the server's allow-list matches the base type.
             const type = (mediaRecorder.mimeType || "audio/webm").split(";")[0].trim();
-            setBlob(new Blob(chunks.current, { type }));
+            const finished = new Blob(chunks.current, { type });
+            setBlob(finished);
+            // A timed-mock Next waiting for this recording (stopAndCollect) gets it directly.
+            const waiter = blobWaiterRef.current;
+            blobWaiterRef.current = null;
+            waiter?.(finished);
           }
         };
         mediaRecorder.start();
         startMeter(stream);
         setRecording(true);
         setSeconds(0);
+        // Timed mock: the 30 seconds count from the moment recording actually begins (after any
+        // microphone permission prompt or hand-over), and are stored, so a refresh keeps the same
+        // deadline rather than starting a new one.
+        if (mockTimed && question?._id && !readQuestionTimer(testSessionId, question._id).answerEndsAt) {
+          writeQuestionTimer(testSessionId, question._id, { answerEndsAt: Date.now() + MOCK_SPEAKING_ANSWER_SECONDS * 1000 });
+        }
         timer.current = setInterval(() => {
           elapsed.current += 1;
           setSeconds(elapsed.current);
-          if (elapsed.current >= limit) {
+          // In the timed mock the stored deadline stops the recording (see the timed-mock effect).
+          if (!mockTimed && elapsed.current >= limit) {
             // Running out of time is the end of an auto-flow (or mock one-take) attempt, not a
             // pause: the take goes off for scoring by itself, exactly as it does in the real test.
             if (submitsWhileRecording) autoSubmitRef.current = true;
@@ -480,7 +535,18 @@ export default function Speaking({
         // microphone must leave the prompt audio able to arm the recorder again.
         autoStartedRef.current = false;
         toast.error("Microphone permission is required. Check your browser permissions and try again.");
+        // Timed mock: without a microphone nothing can be recorded, so the answer time ends now.
+        if (token === startTokenRef.current) endMockAnswerWindowNow();
       });
+  }
+
+  // Timed mock only: closes this question's answer window at once (recording could not start). The
+  // timed-mock effect then finishes the question as unanswered. Never reopens a window.
+  function endMockAnswerWindowNow() {
+    if (!mockTimed || !question?._id) return;
+    if (!readQuestionTimer(testSessionId, question._id).answerEndsAt) {
+      writeQuestionTimer(testSessionId, question._id, { answerEndsAt: Date.now() });
+    }
   }
 
   // Always the current render's start(), for the preparation countdown below.
@@ -524,6 +590,173 @@ export default function Speaking({
     start();
   }
 
+  // ---- Timed mock (PTE Core Mock Test) ---------------------------------------------------------
+  //
+  // One loop per question reads the stored deadlines (mockTimers.js) and moves the question along:
+  //   listen  - a question with prompt audio waits for it to finish (promptAudioDone below);
+  //   prep    - 30 seconds, counted from when the audio finished or the question first appeared;
+  //   record  - recording starts by itself, once; its 30 seconds count from when it actually starts;
+  //   done    - recording stops and the answer is submitted by itself, or, if nothing was recorded,
+  //             the question is left unanswered. Either way the mock is told (onTimedComplete).
+  // The loop is cleared on unmount, so no timer outlives its question, and every step is guarded so
+  // it happens at most once. A refresh re-reads the same deadlines and carries on from there.
+
+  // The question's time is over: deal with it exactly once. Always the current render's copy.
+  function finishMockAnswer() {
+    if (mockFinishedRef.current || result) return;
+    mockFinishedRef.current = true;
+    setMockPhase("done");
+    // Until the submit below has run its course, Next stays disabled.
+    beginMockFinishing();
+    if (recorder.current) {
+      // Stopping finalizes the recording (onstop); it is then submitted — the same path as Next.
+      stopAndCollect().then((take) => {
+        if (take) { submit(take); return; }
+        // Not finalized in time: Next becomes available, to submit it once it arrives.
+        endMockFinishing();
+        setProblem("Your recording is still being finalized. Press Next in a moment to submit it.");
+      });
+      return;
+    }
+    if (blob) {
+      submit();
+      return;
+    }
+    // Nothing was recorded. Abandon any start still waiting on the microphone.
+    startTokenRef.current += 1;
+    leaveMockUnanswered("No answer was recorded for this question, so it was left unanswered.");
+  }
+  finishMockRef.current = finishMockAnswer;
+
+  function beginMockFinishing() {
+    mockFinishingRef.current = true;
+    setMockFinishing(true);
+  }
+  function endMockFinishing() {
+    if (!mockFinishingRef.current) return;
+    mockFinishingRef.current = false;
+    setMockFinishing(false);
+  }
+
+  // Stops the recorder and resolves with the recording once onstop has finalized it, or null if
+  // nothing is recording or it is not finalized within a few seconds (then the recording, if it
+  // arrives later, is still kept on screen and can be submitted again).
+  function stopAndCollect() {
+    if (!recorder.current) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const timeout = setTimeout(() => {
+        if (blobWaiterRef.current === settle) blobWaiterRef.current = null;
+        resolve(null);
+      }, 5000);
+      function settle(finished) {
+        clearTimeout(timeout);
+        resolve(finished);
+      }
+      blobWaiterRef.current = settle;
+      stop();
+    });
+  }
+
+  function leaveMockUnanswered(message) {
+    endMockFinishing();
+    setMockPhase("done");
+    setProblem(message);
+    toast.error(message);
+    onTimedComplete?.(question?._id);
+  }
+
+  useEffect(() => {
+    if (!mockTimed || !question?._id || existingResult) return undefined;
+    const sessionId = testSessionId;
+    const questionId = question._id;
+    // Without prompt audio, preparation starts the first time the question appears.
+    if (!question.audioUrl && !readQuestionTimer(sessionId, questionId).prepEndsAt) {
+      writeQuestionTimer(sessionId, questionId, { prepEndsAt: Date.now() + MOCK_SPEAKING_PREP_SECONDS * 1000 });
+    }
+    const secondsUntil = (deadline) => Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    function tick() {
+      if (!aliveRef.current || mockFinishedRef.current) return;
+      const stored = readQuestionTimer(sessionId, questionId);
+      const now = Date.now();
+      if (!stored.prepEndsAt) { setMockPhase("listen"); setMockLeft(null); return; }
+      if (now < stored.prepEndsAt) { setMockPhase("prep"); setMockLeft(secondsUntil(stored.prepEndsAt)); return; }
+      if (stored.answerEndsAt && now >= stored.answerEndsAt) { setMockLeft(0); finishMockRef.current?.(); return; }
+      setMockPhase("record");
+      setMockLeft(stored.answerEndsAt ? secondsUntil(stored.answerEndsAt) : MOCK_SPEAKING_ANSWER_SECONDS);
+      if (!mockRecordRequestedRef.current) {
+        mockRecordRequestedRef.current = true;
+        startRef.current?.();
+      }
+    }
+    tick();
+    const id = setInterval(tick, 250);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per question
+  }, [mockTimed, question?._id]);
+
+  // The prompt audio finished (or could not play at all): preparation starts now. Only the first
+  // time — replaying the audio later never restarts or extends it.
+  function promptAudioDone() {
+    if (!mockTimed || !question?._id || result) return;
+    if (!readQuestionTimer(testSessionId, question._id).prepEndsAt) {
+      writeQuestionTimer(testSessionId, question._id, { prepEndsAt: Date.now() + MOCK_SPEAKING_PREP_SECONDS * 1000 });
+    }
+  }
+
+  // The mock's Next button.
+  //   - During the prompt audio and preparation: not available (the button is disabled; refused
+  //     here too, in case it is pressed anyway).
+  //   - While recording: finishes early. The answer window is closed in storage (so a refresh cannot
+  //     reopen it), the recorder is stopped, the finalized recording is awaited and submitted
+  //     through the same submit() the timer uses. The test moves on only once that submit has
+  //     succeeded; an empty or silent take is left unanswered instead of being submitted.
+  //   - After the time is over: resends a recording whose submit failed.
+  //   - `finishing` (Finish Test): the same, except that during the prompt audio or preparation —
+  //     nothing recorded yet — it simply lets the test finish instead of refusing.
+  // Guarded by mockFinishedRef and mockFinishingRef, so Next and the timer can never both finish
+  // the question, and nothing runs while a finish is still in progress.
+  useMockNext(mockTimed ? mockNextRef : null, async ({ finishing = false } = {}) => {
+    if (result) return true;
+    // Already stopping or submitting: "busy" (Next stays put; Finish Test waits and asks again).
+    if (mockFinishingRef.current || busy) return "busy";
+    if (mockPhase === "record" && recording && recorder.current && !mockFinishedRef.current) {
+      mockFinishedRef.current = true; // the timer loop stands down from here on
+      setMockEndedEarly(true);
+      beginMockFinishing();
+      setMockPhase("done");
+      writeQuestionTimer(testSessionId, question._id, { answerEndsAt: Date.now() });
+      const take = await stopAndCollect();
+      if (!take) {
+        endMockFinishing();
+        setProblem("Your recording is still being finalized. Press Next in a moment to submit it.");
+        return "busy";
+      }
+      return submit(take);
+    }
+    // Time over (or finished early) and nothing still in progress: resend a recording whose submit
+    // failed, or — when no recording ever arrived — move on with the question unanswered.
+    if (mockPhase === "done") return blob ? submit() : true;
+    if (finishing) return true;
+    toast.error(mockPhase === "listen"
+      ? "Listen to the question audio first. Preparation starts when it finishes."
+      : "Next becomes available once recording has started.");
+    return false;
+  });
+
+  // Whether the mock's Next button can be used right now (CoreMock disables it otherwise): while
+  // recording is actually running, or once the question's time is over and no finish is still in
+  // progress (to resend a failed submit, or to move on when no recording arrived). Never during the
+  // prompt audio, preparation, or while the microphone is still starting.
+  const mockNextAllowed = !mockTimed || Boolean(result)
+    || (!mockFinishing && !busy && (
+      (mockPhase === "record" && recording)
+      || mockPhase === "done"
+    ));
+  useEffect(() => {
+    if (mockTimed) onMockNextAllowed?.(question?._id, mockNextAllowed);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reported on change only
+  }, [mockTimed, question?._id, mockNextAllowed]);
+
   // The prompt audio finishing is the only thing that starts an auto-flow recording (Repeat
   // Sentence), and — in practice — a Respond to a Situation recording. Fires on the audio's natural
   // end only: pausing, resuming or seeking never ends it. Guarded on every state that means an
@@ -549,10 +782,23 @@ export default function Speaking({
     submit();
   }
 
-  async function submit() {
-    if (!blob) {
+  // Resolves true once the answer is submitted, false otherwise (callers that ignore it are unchanged).
+  // `finalized` is the recording to send when the caller already holds it (the timed mock's early
+  // Next, which cannot wait for `blob` state to update); anything else — no argument, or a click
+  // event — sends the current `blob`, exactly as before.
+  async function submit(finalized) {
+    const take = finalized instanceof Blob ? finalized : blob;
+    if (!take) {
+      endMockFinishing();
       toast.error("Record an answer first.");
-      return;
+      return false;
+    }
+    // Timed mock: a recording with no bytes at all is not valid audio (the server refuses it), and
+    // the question cannot be recorded again, so nothing is submitted and it is left unanswered.
+    if (mockTimed && take.size === 0) {
+      setBlob(null);
+      leaveMockUnanswered("No audio was captured for this question, so it was left unanswered.");
+      return true;
     }
     setProblem("");
     // Is there any sound in the recording itself? Only a take that is silent all the way through
@@ -561,15 +807,22 @@ export default function Speaking({
     // the server transcribes it. If the level cannot be measured, the answer is sent.
     setBusy(true);
     if (!transcript.trim()) {
-      const peak = await recordedPeakLevel(blob);
+      const peak = await recordedPeakLevel(take);
       if (peak !== null && peak < SILENT_RECORDING_PEAK) {
         setBusy(false);
-        setProblem(`We couldn't hear any sound in your recording${micLabelRef.current ? ` from "${micLabelRef.current}"` : ""}. Check that this is the microphone you are speaking into and that it isn't muted, then record again.`);
-        return;
+        const silentMessage = `We couldn't hear any sound in your recording${micLabelRef.current ? ` from "${micLabelRef.current}"` : ""}.`;
+        if (mockTimed) {
+          // A timed mock question cannot be recorded again: nothing is submitted for it.
+          setBlob(null);
+          leaveMockUnanswered(`${silentMessage} This question was left unanswered.`);
+          return true;
+        }
+        setProblem(`${silentMessage} Check that this is the microphone you are speaking into and that it isn't muted, then record again.`);
+        return false;
       }
     }
     const form = new FormData();
-    form.append("audio", blob, "speaking.webm");
+    form.append("audio", take, "speaking.webm");
     form.append("section", "speaking");
     // The practice page passes no `type` prop (Mock passes the question title), so this used to be
     // submitted as the literal string "undefined" for every practice answer. Fall back to the
@@ -589,11 +842,19 @@ export default function Speaking({
       // A mock shows nothing else on submit — no score, no verdict — so without this the only
       // signal is the button quietly disappearing.
       if (testSessionId) toast.success("Question submitted.");
+      // Timed mock: the answer is in, so the test moves on to the next question.
+      if (mockTimed) onTimedComplete?.(question?._id);
+      return true;
     } catch (submitError) {
       toast.error(submitError.message);
-      setProblem(submitError.message || "Your answer could not be submitted. Please try again.");
+      setProblem(mockTimed
+        ? `${submitError.message || "Your answer could not be submitted."} Your recording is kept — press Next to send it again.`
+        : submitError.message || "Your answer could not be submitted. Please try again.");
+      return false;
     } finally {
       setBusy(false);
+      // Timed mock: this finish has run its course (succeeded, or failed and can be resent).
+      endMockFinishing();
     }
   }
 
@@ -677,7 +938,13 @@ export default function Speaking({
   // Every other task keeps its existing single elapsed / limit display at the top.
   const answerRemaining = Math.max(0, limit - seconds);
   const answerLabel = `Answer time ${formatMMSS((recording || blob || result ? answerRemaining : limit) * 1000)}`;
-  const durationLabel = prepTiming
+  const durationLabel = mockTimed
+    ? (mockPhase === "listen" ? "Preparation starts after the audio"
+      : mockPhase === "prep" ? `Preparation ${formatMMSS((mockLeft ?? MOCK_SPEAKING_PREP_SECONDS) * 1000)}`
+      : mockPhase === "record" ? `Answer time ${formatMMSS((mockLeft ?? MOCK_SPEAKING_ANSWER_SECONDS) * 1000)}`
+      : mockPhase === "done" ? (mockEndedEarly && (mockFinishing || busy) ? "Submitting…" : "Time's up")
+      : `Preparation ${formatMMSS(MOCK_SPEAKING_PREP_SECONDS * 1000)}`)
+    : prepTiming
     ? `Preparation ${formatMMSS((preparing ? prepRemaining : 0) * 1000)}`
     : recording
     ? `${formatMMSS(seconds * 1000)} / ${formatMMSS(limit * 1000)}`
@@ -690,7 +957,15 @@ export default function Speaking({
   // The READY text keeps its standard wording — the transcript-only disclosure included — and only
   // adds how recording begins.
   let stateNote = RECORD_STATES[recordState].note;
-  if (autoFlow && recordState === "ready") {
+  if (mockTimed && !result && mockPhase === "listen") {
+    stateNote = `Listen to the question audio. Your ${MOCK_SPEAKING_PREP_SECONDS}-second preparation time starts as soon as it finishes.`;
+  } else if (mockTimed && !result && mockPhase === "prep") {
+    stateNote = `Prepare your answer. Recording starts automatically in ${mockLeft ?? MOCK_SPEAKING_PREP_SECONDS} second${mockLeft === 1 ? "" : "s"}, and you will then have ${MOCK_SPEAKING_ANSWER_SECONDS} seconds to answer.`;
+  } else if (mockTimed && !result && mockPhase === "record") {
+    stateNote = recording
+      ? `Answer now. Recording stops and your answer is submitted automatically after ${MOCK_SPEAKING_ANSWER_SECONDS} seconds, or press Next when you have finished.`
+      : "Starting the microphone…";
+  } else if (autoFlow && recordState === "ready") {
     stateNote = `${stateNote} Recording starts on its own as soon as the audio has finished playing — there is no button to press.`;
   } else if (oneTake && recordState === "ready") {
     stateNote = `${stateNote} You get one take: once you start recording it cannot be stopped or redone, only submitted.`;
@@ -716,13 +991,15 @@ export default function Speaking({
           <span className="chip">Speaking</span>
           <span
             className={
-              prepTiming
+              mockTimed
+                ? ((mockPhase === "prep" || mockPhase === "record") && mockLeft !== null && mockLeft <= 5 ? "speaking-duration-cap low" : "speaking-duration-cap")
+                : prepTiming
                 ? (preparing && prepRemaining <= 5 ? "speaking-duration-cap low" : "speaking-duration-cap")
                 : seconds >= limit
                 ? "speaking-duration-cap low"
                 : "speaking-duration-cap"
             }
-            role={preparing ? "timer" : undefined}
+            role={preparing || (mockTimed && (mockPhase === "prep" || mockPhase === "record")) ? "timer" : undefined}
           >
             <Clock3 size={15} /> {durationLabel}
           </span>
@@ -770,7 +1047,11 @@ export default function Speaking({
             className="audio"
             controls
             src={mediaUrl(question.audioUrl)}
-            onEnded={autoFlow || recordAfterAudio ? promptAudioEnded : undefined}
+            // Timed mock: the prompt plays by itself (the controls stay, in case the browser blocks
+            // autoplay), and its end — or a failure to play at all — starts preparation.
+            autoPlay={mockTimed && mockPhase === "listen"}
+            onEnded={mockTimed ? promptAudioDone : autoFlow || recordAfterAudio ? promptAudioEnded : undefined}
+            onError={mockTimed ? promptAudioDone : undefined}
           />
         )}
         {question?.type === "repeat-sentence" && !testSessionId && question?._id && (
@@ -863,6 +1144,11 @@ export default function Speaking({
           // Nothing is shown for a submitted mock answer: the inputs are locked, the buttons are
           // gone and the overview square has turned green. The score waits for the results screen.
           testSessionId ? null : <Result result={result} onRetry={retry} retrying={retrying} />
+        ) : mockTimed ? (
+          // Timed mock: nothing to start, stop or submit by hand — not even a recording whose
+          // automatic submit failed: the mock's Next button sends it again (see useMockNext above),
+          // and the message above says so.
+          null
         ) : (
           <div className="task-actions btn-bar is-end">
             {!testSessionId && (

@@ -5,7 +5,15 @@ import { createUser } from "./helpers.js";
 import Question from "../src/models/Question.js";
 import MockPaper from "../src/models/MockPaper.js";
 import TestSession from "../src/models/TestSession.js";
-import { PTE_CORE_MOCK_PLAN, PTE_CORE_MOCK_COUNT } from "../src/pteCoreMockPlan.js";
+import { PTE_CORE_MOCK_PLAN, PTE_CORE_MOCK_COUNT, inSectionOrder, withAttemptLimits } from "../src/pteCoreMockPlan.js";
+
+// What an attempt at a stored paper issues: the paper's own questions, in section order
+// (Speaking -> Writing -> Reading -> Listening), with one Summarize Spoken Text (the paper's first).
+// The stored paper itself keeps its build order and every question.
+const issuedOrder = paper => {
+  const ordered = inSectionOrder(paper.taskPlan, paper.questionIds);
+  return withAttemptLimits(ordered.taskPlan, ordered.questionIds).questionIds.map(String);
+};
 
 // PTE Core Mock Test 1-5: five fixed papers. Re-attempting a mock gives exactly the same questions
 // in the same order; no question appears in two mocks; every task's count is within its range; and
@@ -77,7 +85,7 @@ describe("PTE Core Mock Test 1-5 — fixed papers", () => {
         expect(`${q.section}:${q.type}`).toBe(`${task.section}:${task.type}`);
       }
     }
-    expect(ids(first)).toEqual(papers[0].questionIds.map(String));
+    expect(ids(first)).toEqual(issuedOrder(papers[0]));
 
     // Re-attempt: the very same questions, in the same order.
     const again = await startMock(token, 1);
@@ -88,7 +96,7 @@ describe("PTE Core Mock Test 1-5 — fixed papers", () => {
     const other = await loginAs(await createUser());
     expect(ids(await startMock(other, 1))).toEqual(ids(first));
     const second = await startMock(token, 2);
-    expect(ids(second)).toEqual(papers[1].questionIds.map(String));
+    expect(ids(second)).toEqual(issuedOrder(papers[1]));
     expect(ids(second).some(id => ids(first).includes(id))).toBe(false);
 
     // Papers were built once: re-attempts never rebuilt them.
@@ -152,7 +160,7 @@ describe("PTE Core Mock Test 1-5 — fixed papers", () => {
     const one = new Set(papers[0].questionIds.map(String));
     expect(papers[1].questionIds.some(id => one.has(String(id)))).toBe(false);
     // Re-attempts stay fixed.
-    expect(ids(await startMock(token, 5))).toEqual(papers[4].questionIds.map(String));
+    expect(ids(await startMock(token, 5))).toEqual(issuedOrder(papers[4]));
   });
 
   it("refuses only when a task has fewer active questions in total than one mock needs", async () => {

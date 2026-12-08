@@ -615,6 +615,8 @@ html[data-theme="dark"] .skeleton::after{background:linear-gradient(90deg,transp
    is a sibling of the task rather than part of it, so changing question leaves it untouched. */
 .mock-layout{display:grid;grid-template-columns:minmax(0,1fr) 280px;gap:20px;align-items:start}
 .mock-layout__main{display:grid;gap:18px;min-width:0;align-content:start}
+/* PTE Core Mock Test: the task name above each question — the same type as a question panel's heading. */
+.mock-task-name{font-size:var(--text-xl);margin:0;font-family:var(--font-display);font-weight:700}
 /* The task's own layout collapses to one column here — its rail panels are suppressed during a
    mock, so the 280px track it normally reserves would just be a gap. */
 .mock-layout .task-layout{grid-template-columns:minmax(0,1fr)}
@@ -1704,6 +1706,23 @@ html[data-theme="dark"] button:not(.btn):active{color:inherit}
 .exam-mark.is-full{background:var(--success-bg);color:var(--success)}
 .exam-mark.is-part{background:var(--warning-bg);color:var(--warning)}
 .exam-mark.is-none{background:var(--bg-soft);color:var(--muted-soft)}
+
+/* Mock result: one card per skill, in the dashboard's stat-card style, coloured by section. */
+.mock-skill-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+.mock-skill-card{--sec:var(--sec-speaking);--sec-soft:var(--sec-speaking-soft)}
+.mock-skill-card[data-section="writing"]{--sec:var(--sec-writing);--sec-soft:var(--sec-writing-soft)}
+.mock-skill-card[data-section="reading"]{--sec:var(--sec-reading);--sec-soft:var(--sec-reading-soft)}
+.mock-skill-card[data-section="listening"]{--sec:var(--sec-listening);--sec-soft:var(--sec-listening-soft)}
+.mock-skill-card .stat-card-icon{background:var(--sec-soft);color:var(--sec)}
+.mock-skill-card__score{display:flex;align-items:baseline;gap:6px;margin:2px 0 10px}
+.mock-skill-card__score b{font-family:var(--font-display);font-size:clamp(28px,3vw,36px);font-weight:800;letter-spacing:-.025em;color:var(--ink);line-height:1}
+.mock-skill-card__score span{font-size:var(--text-sm);color:var(--muted)}
+.mock-skill-card__track{position:relative;height:8px;border-radius:4px;background:var(--bg-soft);margin-bottom:16px;overflow:hidden}
+.mock-skill-card__fill{position:absolute;inset:0 auto 0 0;border-radius:4px;background:var(--sec);transition:width .8s cubic-bezier(.22,.61,.36,1)}
+.mock-skill-card .stat-card-grid{gap:10px}
+.mock-skill-card .stat-card-grid b{font-size:var(--text-sm);overflow-wrap:anywhere}
+@media(max-width:1100px){.mock-skill-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:560px){.mock-skill-grid{grid-template-columns:minmax(0,1fr)}.mock-skill-card .stat-card-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
 
 @media(max-width:1000px){.exam-center{grid-template-columns:1fr}}
 @media(max-width:720px){.exam-report__hero{flex-direction:column;align-items:flex-start;gap:22px}}

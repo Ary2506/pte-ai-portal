@@ -147,18 +147,50 @@ describe("Mock test — Save and Submit are different commitments", () => {
     expect((await screen.findAllByText("A"))[0].closest("label").querySelector("input")).toBeDisabled();
   });
 
-  it("warns that saved answers score nothing before finishing", async () => {
+  it("Finish Test submits a complete answer that was only saved, once, before completing the attempt", async () => {
+    // No separate Submit is required: finishing sends a complete answer instead of dropping it.
     api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.submit.mockResolvedValue({ submission: objectiveResult({ answer: 0 }) });
+    api.pteCoreMock.complete.mockResolvedValue({
+      testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN, sectionScores: [] },
+      results: []
+    });
     renderAt("/mock", studentAuthUser());
     await clickStartMock();
     await screen.findByText("Reading Q1");
 
     fireEvent.click((await screen.findAllByText("A"))[0]);
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    fireEvent.click(screen.getByRole("button", { name: /Finish Test|Submit Test/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Finish Test" }));
+    // A complete answer is not "partly completed", so the dialog does not warn that it scores nothing.
+    expect(await screen.findByText("Submit with questions unanswered?")).toBeInTheDocument();
+    expect(screen.queryByText(/score nothing — only submitted/i)).not.toBeInTheDocument();
+    const confirms = await screen.findAllByRole("button", { name: "Finish Test" });
+    fireEvent.click(confirms[confirms.length - 1]);
 
-    expect(await screen.findByText(/saved answers that are not submitted/i)).toBeInTheDocument();
-    expect(screen.getByText(/saved answers score nothing/i)).toBeInTheDocument();
+    await waitFor(() => expect(api.pteCoreMock.complete).toHaveBeenCalledTimes(1));
+    expect(api.submit).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(api.submit.mock.calls[0][0].get("answer"))).toBe(0);
+    expect(api.submit.mock.invocationCallOrder[0]).toBeLessThan(api.pteCoreMock.complete.mock.invocationCallOrder[0]);
+  });
+
+  it("Finish Test does not complete the attempt when the answer on screen could not be submitted", async () => {
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.submit.mockRejectedValue(new Error("Network error"));
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+    await screen.findByText("Reading Q1");
+
+    fireEvent.click((await screen.findAllByText("A"))[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Finish Test" }));
+    const confirms = await screen.findAllByRole("button", { name: "Finish Test" });
+    fireEvent.click(confirms[confirms.length - 1]);
+
+    await waitFor(() => expect(api.submit).toHaveBeenCalledTimes(1));
+    expect((await screen.findAllByText(/the test was not finished/i)).length).toBeGreaterThan(0);
+    expect(api.pteCoreMock.complete).not.toHaveBeenCalled();
+    // Still on the question, with the answer kept.
+    expect((await screen.findAllByText("A"))[0].closest("label").querySelector("input")).toBeChecked();
   });
 
   it("offers no Save for speaking — a recording is one take", async () => {
@@ -198,7 +230,9 @@ describe("Mock test — drafts survive a refresh", () => {
       expect(option.querySelector("input")).toBeChecked();
     });
 
-    // Finishing ends the attempt, so the drafts have nothing left to restore.
+    // Finishing submits the restored complete answer on screen, then ends the attempt, so the
+    // drafts have nothing left to restore.
+    api.submit.mockResolvedValue({ submission: objectiveResult({ answer: 0 }) });
     api.pteCoreMock.complete.mockResolvedValue({
       testSession: { _id: "ts1", status: "COMPLETED", totalScore: 0, totalMaxScore: 4, sectionScores: [] },
       results: []
@@ -247,6 +281,32 @@ describe("Mock test — the report reports what actually happened", () => {
     expect(attempted).toHaveTextContent("2");
     expect(attempted).toHaveTextContent("of 4 questions");
     expect(notAttempted).toHaveTextContent("2");
+  });
+
+  it("re-reads the result while an answer is still being evaluated, without re-submitting anything", async () => {
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    completedWith(
+      [{ _id: "r1", question: "q0", section: "reading", type: "mcq-single", evaluationStatus: "PROCESSING" }],
+      { totalScore: 0, totalMaxScore: 4 }
+    );
+    api.pteCoreMock.result.mockResolvedValue({
+      testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN, sectionScores: [] },
+      results: [{ _id: "r1", question: "q0", section: "reading", type: "mcq-single", score: 1, maxScore: 1, evaluationStatus: "COMPLETED" }]
+    });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+    await screen.findByText("Reading Q1");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    await finishTest();
+    expect(api.pteCoreMock.result).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(20 * 1000 + 100);
+    await waitFor(() => expect(api.pteCoreMock.result).toHaveBeenCalledTimes(1));
+    // Now final: no further reads, and nothing was submitted or re-evaluated.
+    await vi.advanceTimersByTimeAsync(60 * 1000);
+    expect(api.pteCoreMock.result).toHaveBeenCalledTimes(1);
+    expect(api.submit).not.toHaveBeenCalled();
+    expect(api.retryEvaluation).not.toHaveBeenCalled();
   });
 
   it("pages the per-question table instead of printing all eighty rows", async () => {
@@ -1280,7 +1340,37 @@ describe("PTE Core mock report", () => {
     const taskTable = screen.getByText("Performance by task").closest("section");
     const row = within(taskTable).getByText("Multiple Choice, Single Answer").closest("tr");
     expect(row).toHaveTextContent("4"); // issued
-    expect(row).toHaveTextContent("1/4"); // marks of issued
+    expect(row).toHaveTextContent("1/1"); // actual marks of the answered question
+    expect(row).toHaveTextContent("25"); // % of the task's full marks: three questions unanswered
+  });
+
+  it("shows each answer's actual marks and a score card per skill", async () => {
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockResolvedValue({
+      testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN, sectionScores: [] },
+      results: [
+        { _id: "r1", section: "reading", type: "mcq-single", score: 3, maxScore: 5, evaluationStatus: "COMPLETED", question: { _id: "q0", title: "Blanks answer", type: "mcq-single" } },
+        { _id: "r2", section: "reading", type: "mcq-single", score: 1, maxScore: 1, evaluationStatus: "COMPLETED", question: { _id: "q1", title: "Choice answer", type: "mcq-single" } }
+      ]
+    });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+    await screen.findByText("Question 1 of 4");
+    fireEvent.click(screen.getByText("Finish Test"));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getAllByText("Finish Test")[1]);
+    await screen.findByText("Mock Test 1 Complete");
+
+    // The marks each scorer actually awarded, not a share of 1.
+    expect(screen.getByText("Blanks answer").closest("tr")).toHaveTextContent("3/5");
+    expect(screen.getByText("Choice answer").closest("tr")).toHaveTextContent("1/1");
+    // Total actual marks in the summary: 4 of 6.
+    const total = screen.getByText("Total marks").closest(".metric");
+    expect(total).toHaveTextContent("4/6");
+    // A Reading card with its actual marks and answered count.
+    const reading = document.querySelector('.mock-skill-card[data-section="reading"]');
+    expect(reading).toHaveTextContent("4/6");
+    expect(reading).toHaveTextContent("2/4");
   });
 });
 

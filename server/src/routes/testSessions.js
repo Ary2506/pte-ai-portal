@@ -61,7 +61,12 @@ export function mockDurationMs(questionCount) {
 // auto-expires; it keeps behaving exactly as it did before Phase 7.
 // `persist: false` reports the expiry without saving it — for a read-only student view, which must
 // not change the student's data (the student's own next request saves it as usual).
+//
+// The PTE Core Mock Test (testType "pte-core", routes/pteCoreMock.js) has no overall time limit:
+// only its per-question timers decide timing. Its attempts never expire here — including attempts
+// started earlier, which still carry an expiresAt from when it had an overall clock.
 export async function expireIfNeeded(session, { persist = true } = {}) {
+  if (session.testType === "pte-core") return session;
   if (session.status === "IN_PROGRESS" && session.expiresAt && Date.now() >= session.expiresAt.getTime()) {
     session.status = "EXPIRED";
     if (persist) await session.save();

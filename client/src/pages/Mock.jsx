@@ -44,7 +44,9 @@ export function MockTimer({ remainingMs }) {
   </div>;
 }
 
-export function MockQuestionNav({ questions, idx, answered, saved, onJump }) {
+// `canJump(i)` is optional (the PTE Core Mock passes it): a question it refuses is shown disabled.
+// Without it every question can be opened, as before.
+export function MockQuestionNav({ questions, idx, answered, saved, onJump, canJump }) {
   // Grouped by section, keeping each question's position in the WHOLE test as its number, so the
   // overview and the "Question 34 of 80" readout always agree. A flat strip of eighty numbers was
   // readable at four and is a wall at eighty.
@@ -78,6 +80,7 @@ export function MockQuestionNav({ questions, idx, answered, saved, onJump }) {
               : "unanswered";
             return <button key={question._id || i} type="button" className={`mock-qnav-item ${state}`}
               onClick={() => onJump(i)} aria-current={i === idx || undefined}
+              disabled={canJump ? !canJump(i) : undefined}
               title={`Question ${i + 1} — ${state}`}>{i + 1}</button>;
           })}
         </div>
