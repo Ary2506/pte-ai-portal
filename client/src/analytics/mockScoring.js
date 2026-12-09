@@ -10,9 +10,9 @@
 //   evaluation (or Repeat Sentence's word alignment) for speaking and writing, each as score out of
 //   maxScore. Credit = score ÷ maxScore, so partial answers keep exactly the partial marks their
 //   scorer gave, an incorrect answer earns 0, and nothing is added for merely answering.
-//   Each question the attempt issued is worth the same (1): the scorers' maxScore scales are not
-//   comparable (an AI score is out of 90, a single choice out of 1, a fill-in-the-blanks out of its
-//   number of blanks), and no official per-task weights exist to use instead.
+//   Within a section, every question the attempt issued carries the same weight (below): the
+//   scorers' maxScore scales are not comparable (an AI score is out of 90, a single choice out of 1,
+//   a fill-in-the-blanks out of its number of blanks), and no official per-task weights exist.
 //
 // An answer that has no final evaluation never earns credit and is never counted as wrong:
 //   PENDING / PROCESSING  — evaluation still running: its skill is pending.
@@ -20,11 +20,15 @@
 //   heuristic             — scored by the length-based fallback used only when no AI service is
 //                           configured; that is an estimate, not an evaluation of the answer.
 //
-// Skill score (10–90) = ROUND(10 + earned credit ÷ questions issued in the skill × 80).
-// An unanswered question counts as 0 (it is in the questions issued, with no credit).
-// Overall = ROUND((Listening + Reading + Speaking + Writing) ÷ 4), only when all four are final.
+// Scores out of 90 — one scale for everything:
+//   Question credit  = awarded marks ÷ the question's own maximum marks (0–1; see answerOutcome).
+//   Skill score      = (sum of question credits ÷ questions issued in that skill) × 90, so every
+//                      attempt is scored on its own issued questions and an unanswered question
+//                      counts 0. Each skill is 0–90 on its own. Rounded to 0.01.
+//   Overall score    = (Speaking + Writing + Reading + Listening) ÷ 4, from the four ROUNDED skill
+//                      scores, rounded to 0.01 — so it is always the average of what is shown.
+//   Overall appears only when all four skills are final (nothing pending, failed or unscored).
 
-export const SCORE_MIN = 10;
 export const SCORE_MAX = 90;
 
 export const MOCK_SKILLS = Object.freeze([
@@ -36,11 +40,22 @@ export const MOCK_SKILLS = Object.freeze([
 
 const UNFINISHED = new Set(["PENDING", "PROCESSING"]);
 
-/** A share of full marks (0–1) on the 10–90 scale. */
-export function toSkillScale(ratio) {
-  const clamped = Math.min(1, Math.max(0, ratio));
-  return Math.min(SCORE_MAX, Math.max(SCORE_MIN, Math.round(SCORE_MIN + clamped * (SCORE_MAX - SCORE_MIN))));
+// Scores are carried as whole hundredths (integers), so the average is taken of exactly the
+// figures shown: 72, 80, 68, 80 -> 75, never 74.99999.
+const MAX_HUNDREDTHS = SCORE_MAX * 100; // 9000
+
+/**
+ * A score out of 90, in hundredths: (sum of `credits` ÷ `issued`) × 90, each credit clamped to 0–1.
+ * `issued` is the number of questions the skill (or task) issued; answers it lacks count as 0.
+ */
+export function scoreHundredths(credits, issued) {
+  if (!(issued > 0)) return 0;
+  const earned = (credits || []).reduce((sum, credit) => sum + Math.min(1, Math.max(0, credit)), 0);
+  return Math.min(MAX_HUNDREDTHS, Math.max(0, Math.round((earned / issued) * MAX_HUNDREDTHS)));
 }
+
+/** Hundredths as a score (e.g. 7525 -> 75.25). */
+export const fromHundredths = hundredths => hundredths / 100;
 
 /**
  * What one submitted answer counts for.
@@ -115,9 +130,11 @@ export function issuedPerSection(testSession) {
 
 /**
  * The whole attempt, scored from its answers.
- * skills[]: { key, label, status, score, earned, maximum, pending, failed, unscored }
- *   status: "scored" | "pending" | "failed" | "unscored" | "missing" (score is null unless "scored")
- * overall: a number only when all four skills are scored.
+ * skills[]: { key, label, status, score, outOf, earned, maximum, pending, failed, unscored }
+ *   score: the skill's score out of `outOf` (90), null unless status is "scored"
+ *   status: "scored" | "pending" | "failed" | "unscored" | "missing"
+ *   earned: credit summed over its answers; maximum: questions the skill issued
+ * overall: out of 90, the average of the four skill scores, only when all four are scored.
  */
 export function scoreMockAttempt(testSession, rows) {
   const answers = countedAnswers(testSession, rows).map(row => ({ row, outcome: answerOutcome(row) }));
@@ -131,18 +148,22 @@ export function scoreMockAttempt(testSession, rows) {
     const failed = count("failed");
     const unscored = count("unscored");
     const invalid = count("invalid");
-    const earned = own.reduce((sum, a) => sum + (a.outcome.state === "scored" ? a.outcome.credit : 0), 0);
+    const credits = own.filter(a => a.outcome.state === "scored").map(a => a.outcome.credit);
+    const earned = credits.reduce((sum, credit) => sum + credit, 0);
     let status = "scored";
     if (pending) status = "pending";
     else if (failed) status = "failed";
     else if (unscored) status = "unscored";
     else if (invalid || maximum <= 0 || own.length > maximum) status = "missing";
+    const hundredths = status === "scored" ? scoreHundredths(credits, maximum) : null;
     return {
       key: skill.key,
       label: skill.label,
       sections: skill.sections,
       status,
-      score: status === "scored" ? toSkillScale(earned / maximum) : null,
+      score: hundredths === null ? null : fromHundredths(hundredths),
+      hundredths,
+      outOf: SCORE_MAX,
       earned,
       maximum,
       pending,
@@ -152,7 +173,11 @@ export function scoreMockAttempt(testSession, rows) {
   });
 
   const complete = skills.every(skill => skill.status === "scored");
-  const overall = complete ? Math.round(skills.reduce((sum, skill) => sum + skill.score, 0) / skills.length) : null;
+  // The average of the four ROUNDED skill scores (in hundredths), rounded to 0.01 — so it is always
+  // the average of exactly the four scores shown.
+  const overall = complete
+    ? fromHundredths(Math.round(skills.reduce((sum, skill) => sum + skill.hundredths, 0) / skills.length))
+    : null;
   const of = label => answers.filter(a => a.outcome.label === label).length;
   const totalIssued = [...issued.values()].reduce((a, b) => a + b, 0) || Number(testSession?.totalQuestions) || 0;
   return {

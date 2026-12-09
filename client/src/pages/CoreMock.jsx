@@ -24,7 +24,7 @@ import {
   clearMockTimers, MOCK_LISTENING_SECONDS, MOCK_READING_SECONDS, MOCK_SST_SECONDS, readQuestionTimer, writeQuestionTimer
 } from "../practice/mockTimers.js";
 import { mockDraftSubmission } from "../PracticeObjective.jsx";
-import { answerOutcome, scoreMockAttempt } from "../analytics/mockScoring.js";
+import { answerOutcome, fromHundredths, SCORE_MAX, scoreHundredths, scoreMockAttempt } from "../analytics/mockScoring.js";
 
 // PTE Core Mock Test — one timed, four-skill examination (Speaking -> Writing -> Reading ->
 // Listening) built server-side from server/src/pteCoreMockPlan.js. It replaces the original mock's
@@ -67,33 +67,6 @@ function clampPercent(score, max) {
   return max ? Math.min(100, Math.max(0, Math.round((score / max) * 100))) : null;
 }
 
-const round2 = value => Math.round(value * 100) / 100;
-
-/**
- * The marks one answer actually earned, on its own task's scale: score out of maxScore exactly as its
- * scorer awarded them (e.g. 3/5 blanks, 71/90 from the AI evaluation). Only for a final, scored
- * answer; a row carrying only the server's 1 / 0.5 / 0 mark counts as that mark out of 1.
- */
-function actualMarksOf(row, outcome) {
-  if (outcome?.state !== "scored") return null;
-  const score = Number(row?.score);
-  const max = Number(row?.maxScore);
-  if (row?.score !== null && row?.score !== undefined && Number.isFinite(score) && Number.isFinite(max) && max > 0) {
-    return { earned: Math.min(max, Math.max(0, score)), available: max };
-  }
-  return { earned: outcome.credit, available: 1 };
-}
-
-/** Actual marks added up over a list of { row, outcome } answers (final, scored ones only). */
-function sumActualMarks(answers) {
-  return answers.reduce((total, a) => {
-    const marks = actualMarksOf(a.row, a.outcome);
-    return marks ? { earned: total.earned + marks.earned, available: total.available + marks.available, scored: total.scored + 1 } : total;
-  }, { earned: 0, available: 0, scored: 0 });
-}
-
-const formatMarks = marks => (marks && marks.available > 0 ? `${round2(marks.earned)}/${round2(marks.available)}` : "—");
-
 const SKILL_STATUS_BADGE = {
   scored: { tone: "good", text: "Scored" },
   pending: { tone: "warn", text: "Pending" },
@@ -104,14 +77,13 @@ const SKILL_STATUS_BADGE = {
 
 /**
  * One skill's result, as a card in the same style as the dashboard's cards (stat-card): the skill's
- * own colour and icon, its 10–90 score with a bar, then the actual marks its answers earned.
+ * own colour and icon, its score out of 90 with a bar, then how many questions were answered.
  */
 function SkillScoreCard({ skill, section, answers }) {
   const Icon = SECTION_ICONS[section] || Trophy;
-  const marks = sumActualMarks(answers);
   const badge = SKILL_STATUS_BADGE[skill.status] || SKILL_STATUS_BADGE.missing;
   const correct = answers.filter(a => a.outcome.label === "correct").length;
-  const fill = skill.score === null ? null : clampPercent(skill.score - 10, 80);
+  const fill = skill.score === null ? null : clampPercent(skill.score, skill.outOf);
   return <div className="panel stat-card mock-skill-card" data-section={section}>
     <div className="stat-card-head">
       <div className="stat-card-icon"><Icon size={19} aria-hidden="true"/></div>
@@ -122,13 +94,13 @@ function SkillScoreCard({ skill, section, answers }) {
       <Badge tone={badge.tone}>{badge.text}</Badge>
     </div>
     <div className="mock-skill-card__score">
-      <b className="num-mono">{skill.score ?? "—"}</b><span>/ 90</span>
+      <b className="num-mono">{skill.score ?? "—"}</b><span>/ {skill.outOf}</span>
     </div>
     <div className="mock-skill-card__track" aria-hidden="true">
       {fill !== null && <span className="mock-skill-card__fill" style={{ width: `${fill}%` }}/>}
     </div>
     <div className="stat-card-grid">
-      <div><span>Marks</span><b>{formatMarks(marks)}</b></div>
+      <div><span>Questions</span><b>{skill.maximum}</b></div>
       <div><span>Answered</span><b>{answers.length}/{skill.maximum}</b></div>
       <div><span>Correct</span><b>{correct}</b></div>
     </div>
@@ -176,8 +148,6 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
   const totalQuestions = testSession.totalQuestions ?? counts.attempted + counts.notAttempted;
   const unresolved = scoring.skills.filter(s => s.status !== "scored");
   const listOf = status => scoring.skills.filter(s => s.status === status).map(s => s.label).join(", ");
-  // Actual marks: what the answers earned on their own scales (see actualMarksOf), added up.
-  const totalMarks = sumActualMarks(scoring.answers);
 
   const skillCards = SECTION_ORDER.map(section => {
     const skill = scoring.skills.find(s => s.sections.includes(section));
@@ -187,16 +157,15 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
 
   const taskRows = (testSession.taskPlan || []).map(task => {
     const taskAnswers = scoring.answers.filter(a => a.row.section === task.section && (a.row.question?.type || a.row.type) === task.type);
-    const credit = taskAnswers.reduce((sum, a) => sum + (a.outcome.state === "scored" ? a.outcome.credit : 0), 0);
     const awaiting = taskAnswers.some(a => a.outcome.state !== "scored");
+    // The same scale as the skills: (credits ÷ questions the task issued) × 90; unanswered = 0.
+    const credits = taskAnswers.filter(a => a.outcome.state === "scored").map(a => a.outcome.credit);
     return {
       id: `${task.section}-${task.type}`,
       ...task,
       attempted: taskAnswers.length,
-      marks: sumActualMarks(taskAnswers),
       awaiting,
-      // Share of the task's full marks, every issued question counted (unanswered ones as 0).
-      percent: awaiting ? null : clampPercent(credit, task.issued)
+      score: awaiting ? null : fromHundredths(scoreHundredths(credits, task.issued))
     };
   });
 
@@ -208,13 +177,14 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
   return <>{liveRegions}<Page title={`${testSession.mockNumber ? `Mock Test ${testSession.mockNumber}` : "PTE Core Mock Test"} Complete`} subtitle="Your full four-skill examination report.">
     {/* The same hero as the dashboard (command-hero): score ring, then the key figures. */}
     <section className="command-hero exam-report__hero">
-      <ScoreRing value={overall} max={90} size={172} caption={overall === null ? "Pending" : "Overall score"}/>
+      <ScoreRing value={overall} max={SCORE_MAX} size={172} round={false} decimals={2}
+        caption={overall === null ? "Pending" : "Overall score"}/>
       <div className="command-hero__metrics exam-report__summary">
         <h2>Overall Practice Score</h2>
         <p className="muted">
           {overall === null
             ? "The overall score appears once every skill has been fully evaluated."
-            : `${overall} out of 90 — the average of your four skill scores.`}{" "}
+            : `${overall} out of ${SCORE_MAX} — the average of your four skill scores.`}{" "}
           Based on your actual answers — a practice score, not an official Pearson PTE score.
         </p>
         {retrying > 0 && <p className="mock-locked-note" role="status" style={{ margin: "8px 0" }}>
@@ -242,8 +212,6 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
           Time ran out before the test was submitted, so it was scored from the answers you submitted in time.
         </p>}
         <MetricStrip>
-          <Metric label="Total marks" value={totalMarks.scored ? formatMarks(totalMarks) : null}
-            hint={`from ${totalMarks.scored} scored ${totalMarks.scored === 1 ? "answer" : "answers"}`}/>
           <Metric label="Correct" value={counts.correct} hint="full marks"/>
           {counts.partial > 0 && <Metric label="Partly correct" value={counts.partial} hint="the marks they earned"/>}
           <Metric label="Incorrect" value={counts.incorrect} hint="no marks"/>
@@ -256,7 +224,7 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
     <div className="page-stack">
       <section>
         <SectionHeader label="Skill scores" title="Speaking, Writing, Reading and Listening"
-          description="Each skill is scored 10–90 from what your answers earned, out of the questions it issued. Marks are your actual marks on the answered questions."/>
+          description={`Each skill is scored out of ${SCORE_MAX} from the credit your answers earned, out of the questions it issued. Unanswered questions score zero.`}/>
         <div className="mock-skill-grid">
           {skillCards.map(card => <SkillScoreCard key={card.section} {...card}/>)}
         </div>
@@ -270,8 +238,7 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
             { key: "task", label: "Task", render: r => <b>{r.label}</b> },
             { key: "issued", label: "Questions", align: "right", render: r => <span className="num-mono">{r.issued}</span> },
             { key: "attempted", label: "Attempted", align: "right", render: r => <span className="num-mono">{r.attempted}</span> },
-            { key: "marks", label: "Marks", align: "right", render: r => <b className="num-mono">{formatMarks(r.marks)}</b> },
-            { key: "percent", label: "%", align: "right", render: r => <span className="num-mono">{r.percent ?? "—"}</span> }
+            { key: "score", label: `Score /${SCORE_MAX}`, align: "right", render: r => <b className="num-mono">{r.score ?? (r.awaiting ? "Pending" : "—")}</b> }
           ]}
           rows={taskRows}
           empty={<EmptyState title="Task breakdown is not available for this attempt"/>}
@@ -286,10 +253,6 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
             { key: "section", label: "Skill", render: r => SECTION_LABELS[r.section] || titleCase(r.section) },
             { key: "task", label: "Task", render: r => taskNameFor(testSession.taskPlan, r.section, r.question?.type || r.type) },
             { key: "title", label: "Question", render: r => r.question?.title || "—" },
-            { key: "score", label: "Mark", align: "right", render: r => {
-                const o = outcome(r);
-                return <b className="num-mono">{formatMarks(actualMarksOf(r, o))}</b>;
-              } },
             { key: "status", label: "Result", render: r => {
                 const o = outcome(r);
                 if (o.state === "pending") return <span className="muted">Being evaluated</span>;

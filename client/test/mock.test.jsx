@@ -1340,11 +1340,11 @@ describe("PTE Core mock report", () => {
     const taskTable = screen.getByText("Performance by task").closest("section");
     const row = within(taskTable).getByText("Multiple Choice, Single Answer").closest("tr");
     expect(row).toHaveTextContent("4"); // issued
-    expect(row).toHaveTextContent("1/1"); // actual marks of the answered question
-    expect(row).toHaveTextContent("25"); // % of the task's full marks: three questions unanswered
+    // One of four right: 1 ÷ 4 × 90 = 22.5 on the task's /90 score.
+    expect(within(row).getByText("22.5")).toBeInTheDocument();
   });
 
-  it("shows each answer's actual marks and a score card per skill", async () => {
+  it("shows only scores out of 90 — no raw marks and no second scale", async () => {
     api.pteCoreMock.start.mockResolvedValue(startedSession());
     api.pteCoreMock.complete.mockResolvedValue({
       testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN, sectionScores: [] },
@@ -1361,16 +1361,26 @@ describe("PTE Core mock report", () => {
     fireEvent.click(screen.getAllByText("Finish Test")[1]);
     await screen.findByText("Mock Test 1 Complete");
 
-    // The marks each scorer actually awarded, not a share of 1.
-    expect(screen.getByText("Blanks answer").closest("tr")).toHaveTextContent("3/5");
-    expect(screen.getByText("Choice answer").closest("tr")).toHaveTextContent("1/1");
-    // Total actual marks in the summary: 4 of 6.
-    const total = screen.getByText("Total marks").closest(".metric");
-    expect(total).toHaveTextContent("4/6");
-    // A Reading card with its actual marks and answered count.
+    // Reading: (0.6 + 1 + 0 + 0) ÷ 4 × 90 = 36, shown on the Reading card out of 90.
     const reading = document.querySelector('.mock-skill-card[data-section="reading"]');
-    expect(reading).toHaveTextContent("4/6");
-    expect(reading).toHaveTextContent("2/4");
+    expect(within(reading).getByText("36")).toBeInTheDocument();
+    expect(within(reading).getByText("/ 90")).toBeInTheDocument();
+    expect(reading).toHaveTextContent("2/4"); // answered of issued — a count, not a score
+    // The task table scores the task on the same scale.
+    const taskRow = within(screen.getByText("Performance by task").closest("section"))
+      .getByText("Multiple Choice, Single Answer").closest("tr");
+    expect(within(taskRow).getByText("36")).toBeInTheDocument();
+
+    // No second scoring system anywhere on the page.
+    expect(screen.queryByText("Total marks")).not.toBeInTheDocument();
+    expect(screen.queryByText("Marks")).not.toBeInTheDocument();
+    const page = document.body.textContent;
+    expect(page).not.toMatch(/22\.5/);
+    expect(page).not.toMatch(/\b3\/5\b/); // the raw fill-in-the-blanks marks
+    expect(page).not.toMatch(/\b4\/6\b/); // a raw marks total
+    expect(page).not.toMatch(/10[–-]90/);
+    // The per-question table keeps its verdicts but no raw Mark column.
+    expect(screen.getByText("Blanks answer").closest("tr")).toHaveTextContent("Partly correct");
   });
 });
 
