@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { Clock3, Eye, EyeOff, List, RotateCcw, Save, Sparkles } from "lucide-react";
 import { api } from "../api.js";
 import { Result } from "../PracticeObjective.jsx";
@@ -6,6 +6,7 @@ import { useToast } from "../components/toast.jsx";
 import { Button, NavButton } from "../components/Button.jsx";
 import TaskTips, { AI_SCORING_NOTE, useTaskRail } from "./TaskTips.jsx";
 import { ANSWER_MAX_LENGTH, TASK_CHAR_LIMITS, countCharacters, lengthState } from "./answerLimits.js";
+import { MOCK_WRITING_SECONDS, readQuestionTimer, useMockNext, writeQuestionTimer } from "./mockTimers.js";
 
 const WRITING_WORD_RANGES = { swt: [40, 100], essay: [200, 300], "write-email": [80, 120] };
 const WRITING_TASK_NAMES = { swt: "Summarize Written Text", essay: "Write Essay", "write-email": "Write Email" };
@@ -58,6 +59,11 @@ export default function Writing({
   onPrevious,
   onNext,
   onBackToList,
+  // PTE Core Mock Test only (pages/CoreMock.jsx): a 10-minute timer per question that submits the
+  // answer by itself at zero (`onTimedComplete` is then told), and the mock's Next button hook.
+  timedMock = false,
+  onTimedComplete,
+  mockNextRef,
 }) {
   const [text, setText] = useState(
     () =>
@@ -73,10 +79,23 @@ export default function Writing({
   // Reset per question by the key={question._id} remount PracticeTask already does.
   const [showAnswer, setShowAnswer] = useState(false);
   const [retrying, setRetrying] = useState(false);
-  const timeLimit = testSessionId ? null : WRITING_TIME_LIMITS[question?.type] ?? null;
+  // PTE Core Mock Test: every Writing question gets its own 10 minutes (MOCK_WRITING_SECONDS). Any
+  // other mock use keeps no timer, as before.
+  const mockTimed = Boolean(testSessionId && timedMock);
+  const timeLimit = testSessionId
+    ? (mockTimed ? MOCK_WRITING_SECONDS : null)
+    : WRITING_TIME_LIMITS[question?.type] ?? null;
   // Counted against a deadline rather than by decrementing, so a throttled background tab
-  // cannot make the clock run slow.
-  const [deadline, setDeadline] = useState(() => Date.now() + (timeLimit ?? 0) * 1000);
+  // cannot make the clock run slow. In the timed mock the deadline is stored per attempt and
+  // question, so a refresh carries on with the time that is left and can never restart it.
+  const [deadline, setDeadline] = useState(() => {
+    if (mockTimed && question?._id && !existingResult) {
+      const stored = readQuestionTimer(testSessionId, question._id).endsAt;
+      if (stored) return stored;
+      return writeQuestionTimer(testSessionId, question._id, { endsAt: Date.now() + MOCK_WRITING_SECONDS * 1000 }).endsAt;
+    }
+    return Date.now() + (timeLimit ?? 0) * 1000;
+  });
   const [now, setNow] = useState(() => Date.now());
   const remaining = Math.max(0, Math.ceil((deadline - now) / 1000));
   const timerRunning = timeLimit !== null && !result && remaining > 0;
@@ -91,14 +110,15 @@ export default function Writing({
     toast.success("Answer saved. You can change it until you submit.");
   }
 
+  // Resolves true once the answer is submitted, false otherwise (callers that ignore it are unchanged).
   async function submit() {
     if (!text.trim()) {
       toast.error("Write a response before submitting.");
-      return;
+      return false;
     }
     if (overLimit) {
       toast.error(`Your response is ${charCount - charLimit} character${charCount - charLimit === 1 ? "" : "s"} over the ${charLimit}-character limit.`);
-      return;
+      return false;
     }
     setBusy(true);
     const form = new FormData();
@@ -117,8 +137,10 @@ export default function Writing({
       // A mock shows nothing else on submit — no score, no verdict — so without this the only
       // signal is the button quietly disappearing.
       if (testSessionId) toast.success("Question submitted.");
+      return true;
     } catch (submitError) {
       toast.error(submitError.message);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -157,6 +179,42 @@ export default function Writing({
   const charCount = countCharacters(text);
   const charLimit = TASK_CHAR_LIMITS[question?.type] ?? null;
   const overLimit = charLimit !== null && charCount > charLimit;
+
+  // ---- Timed mock (PTE Core Mock Test) ---------------------------------------------------------
+  // At zero the answer box locks and what has been written is submitted by itself, through the same
+  // submit() as the button; with nothing written the question is left unanswered. The mock is then
+  // told, so it moves on. Done once per question (mockFinishedRef), including after a refresh that
+  // lands past the deadline. A submit that fails stays on screen and can be sent again.
+  const mockTimeUp = mockTimed && !result && remaining <= 0;
+  const mockFinishedRef = useRef(false);
+  useEffect(() => {
+    if (!mockTimeUp || mockFinishedRef.current) return;
+    mockFinishedRef.current = true;
+    (async () => {
+      if (text.trim() && !overLimit) {
+        if (await submit()) onTimedComplete?.(question?._id);
+        return;
+      }
+      toast.error(text.trim()
+        ? "Time is up. Your answer is over the character limit, so it could not be submitted and this question was left unanswered."
+        : "Time is up. No answer was written for this question, so it was left unanswered.");
+      onTimedComplete?.(question?._id);
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the time runs out
+  }, [mockTimeUp]);
+
+  // The mock's Next button: submit what has been written first, and only move on once it is in.
+  // Leaving with nothing written asks first, because the question cannot be returned to.
+  useMockNext(mockTimed ? mockNextRef : null, async () => {
+    if (result) return true;
+    if (busy) return "busy"; // a submit is already on its way (Finish Test waits for it)
+    if (text.trim() && !overLimit) return submit();
+    if (text.trim() && !mockTimeUp) {
+      toast.error(`Your response is over the ${charLimit}-character limit. Shorten it to submit it.`);
+      return false;
+    }
+    return "confirm-unanswered";
+  });
 
   // maxLength cannot express this: it counts every character, and the limit here ignores
   // whitespace. So the cap is enforced on the way in — typing or pasting past it is refused,
@@ -365,7 +423,7 @@ export default function Writing({
           value={text}
           onChange={(event) => changeText(event.target.value)}
           placeholder="Type your answer here..."
-          disabled={!!result}
+          disabled={!!result || mockTimeUp}
           maxLength={ANSWER_MAX_LENGTH}
           aria-describedby="writing-length"
         />

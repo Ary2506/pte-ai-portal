@@ -10,10 +10,19 @@ import { isFullAccess, sectionStatus } from "../utils/subscription.js";
 import { asyncRoute } from "../utils/asyncRoute.js";
 import { TRANSCRIPT_IS_ANSWER } from "../transcriptPolicy.js";
 import { recordLearningActivity } from "../utils/streak.js";
-import { expireIfNeeded, loadSessionResults, markForSubmission, mockDurationMs } from "./testSessions.js";
+// No overall time limit: an attempt has no expiresAt and never expires (see expireIfNeeded in
+// testSessions.js). Timing is per question, on the client (client/src/practice/mockTimers.js).
+import { loadSessionResults, markForSubmission } from "./testSessions.js";
 import {
-  PTE_CORE_MOCK_COUNT, PTE_CORE_MOCK_PLAN, PTE_CORE_MOCK_PLAN_SIGNATURE, PTE_CORE_MOCK_SECTION_ORDER, questionsPerTask
+  PTE_CORE_MOCK_COUNT, PTE_CORE_MOCK_PLAN, PTE_CORE_MOCK_PLAN_SIGNATURE, PTE_CORE_MOCK_SECTION_ORDER, questionsPerTask,
+  inSectionOrder, planInSectionOrder, withCurrentLabels, withAttemptLimits, questionsPerAttempt
 } from "../pteCoreMockPlan.js";
+
+/** An attempt as sent to the student, its tasks named as in the current plan (nothing stored changes). */
+function presentSession(session) {
+  const plain = typeof session?.toJSON === "function" ? session.toJSON() : session;
+  return { ...plain, taskPlan: withCurrentLabels(plain.taskPlan) };
+}
 
 // PTE Core Mock Test — five fixed, complete four-skill examinations (Mock Test 1-5) built from
 // pteCoreMockPlan.js.
@@ -23,8 +32,8 @@ import {
 //
 // Each mock's paper is built once and stored (models/MockPaper.js): every attempt at Mock Test N
 // gets the same questions in the same order, and no question appears in two mocks.
-//   GET  /api/pte-core-mock/active          resume the attempt in progress (same questions, same clock)
-//   POST /api/pte-core-mock/:id/complete    finish and score — also scores an attempt whose time ran out
+//   GET  /api/pte-core-mock/active          resume the attempt in progress (same questions, answers so far)
+//   POST /api/pte-core-mock/:id/complete    finish and score
 //   GET  /api/pte-core-mock/:id/result      a finished attempt's report, for reopening it
 //
 // Everything else is the existing infrastructure, unchanged: answers go through POST
@@ -338,7 +347,8 @@ router.get("/plan", asyncRoute(async (req, res) => {
   const proposals = proposePapers(saved, buckets);
   const shortfalls = shortfallsFor(buckets);
   // Every mock has the same size: each task's upper limit.
-  const questionsPerMock = PTE_CORE_MOCK_PLAN.reduce((a, t) => a + questionsPerTask(t), 0);
+  // As an attempt issues it (one Summarize Spoken Text; see withAttemptLimits).
+  const questionsPerMock = PTE_CORE_MOCK_PLAN.reduce((a, t) => a + questionsPerAttempt(t), 0);
   const minQuestions = questionsPerMock;
   const maxQuestions = questionsPerMock;
   const mocks = MOCK_NUMBERS.map(number => {
@@ -350,7 +360,7 @@ router.get("/plan", asyncRoute(async (req, res) => {
       number,
       built: Boolean(paper),
       ready: Boolean(paper) || mockShortfalls.length === 0 || shortfallOverrideOn(),
-      totalQuestions: paper ? paper.questionIds.length : questionsPerMock,
+      totalQuestions: paper ? withAttemptLimits(paper.taskPlan, paper.questionIds).questionIds.length : questionsPerMock,
       shortfalls: mockShortfalls,
       attempts: attempts.length,
       lastResult: attempts[0]
@@ -360,16 +370,15 @@ router.get("/plan", asyncRoute(async (req, res) => {
   });
   res.json({
     sections: PTE_CORE_MOCK_SECTION_ORDER,
-    plan: PTE_CORE_MOCK_PLAN.map(t => ({ ...t, perMock: questionsPerTask(t), available: buckets.get(bucketKey(t.section, t.type)).length })),
+    // Described in the order an attempt runs (PTE_CORE_MOCK_SECTION_ORDER).
+    plan: planInSectionOrder().map(t => ({ ...t, perMock: questionsPerAttempt(t), available: buckets.get(bucketKey(t.section, t.type)).length })),
     mocks,
     questionsPerMock,
     shortfalls,
     shortfallOverride: shortfallOverrideOn(),
     ready: mocks.some(m => m.ready),
     minQuestions,
-    maxQuestions,
-    minDurationMinutes: Math.round(mockDurationMs(minQuestions) / 60000),
-    maxDurationMinutes: Math.round(mockDurationMs(maxQuestions) / 60000)
+    maxQuestions
   });
 }));
 
@@ -411,7 +420,12 @@ router.post("/", asyncRoute(async (req, res) => {
     paper = unsavedShortPaper(saved, buckets);
   }
 
-  const { taskPlan, questionIds } = paper;
+  // The stored paper is kept exactly as built; this attempt takes the same questions in section
+  // order (Speaking -> Writing -> Reading -> Listening), each section's own order unchanged.
+  // Then each task cut to its per-attempt limit: exactly one Summarize Spoken Text, the paper's
+  // first (withAttemptLimits). The stored paper is not changed.
+  const ordered = inSectionOrder(paper.taskPlan, paper.questionIds);
+  const { taskPlan, questionIds } = withAttemptLimits(ordered.taskPlan, ordered.questionIds);
   if (!questionIds.length) {
     return res.status(409).json({ message: "No practice questions are available to build a mock test right now.", code: "NO_QUESTIONS" });
   }
@@ -437,8 +451,8 @@ router.post("/", asyncRoute(async (req, res) => {
     totalQuestions: questions.length,
     questionIds: questions.map(q => q._id),
     startedAt,
-    expiresAt: new Date(startedAt.getTime() + mockDurationMs(questions.length)),
-    taskPlan,
+    // No expiresAt: the PTE Core Mock Test has no overall time limit.
+    taskPlan: withCurrentLabels(taskPlan),
     shortfalls
   });
 
@@ -446,36 +460,32 @@ router.post("/", asyncRoute(async (req, res) => {
 }));
 
 // The newest PTE Core attempt decides what the start screen shows:
-//   in progress and in time -> resume it (same questions, answers so far, same clock);
-//   its time ran out before it was finished -> `expiredSessionId`, so the client can score it;
+//   in progress -> resume it (same questions, answers so far);
 //   anything else -> nothing to resume.
+// There is no overall time limit, so an attempt in progress is never ended or scored for running
+// out of time.
 router.get("/active", asyncRoute(async (req, res) => {
   const session = await TestSession.findOne({ user: req.user._id, testType: TEST_TYPE }).sort({ startedAt: -1 });
   if (!session) return res.json({ testSession: null });
-  await expireIfNeeded(session, { persist: !req.studentView });
-  if (session.status === "EXPIRED" && !session.submittedAt) {
-    return res.json({ testSession: null, expiredSessionId: session._id });
-  }
   if (session.status !== "IN_PROGRESS") return res.json({ testSession: null });
 
   const questions = await issuedQuestions(session.questionIds);
   const submissions = await loadSessionResults(session._id);
-  res.json({ testSession: session, questions, submissions });
+  res.json({ testSession: presentSession(session), questions, submissions });
 }));
 
 router.post("/:id/complete", asyncRoute(async (req, res) => {
   const session = await ownedPteCoreSession(req, res);
   if (!session) return;
-  await expireIfNeeded(session);
   if (session.status === "COMPLETED") {
     return res.status(409).json({ message: "This test has already been completed", code: "SESSION_ALREADY_COMPLETED" });
   }
   if (session.status === "ABANDONED") {
     return res.status(409).json({ message: "This attempt was replaced by a newer one and cannot be submitted.", code: "SESSION_ABANDONED" });
   }
-  // IN_PROGRESS, or EXPIRED: an attempt whose time ran out is still scored, from the answers that
-  // were submitted in time (POST /api/submissions refuses anything after expiry). The original
-  // mock refused to score an expired attempt, so a timed-out test produced no result at all.
+  // IN_PROGRESS — or EXPIRED, which only an attempt that ran out of time under the former overall
+  // clock can be (nothing marks an attempt EXPIRED any more): it is still scored, from the answers
+  // it has. The original mock refused to score an expired attempt, so it produced no result at all.
   const timedOut = session.status === "EXPIRED";
 
   // Claimed atomically, so two finishes at once (two tabs at time-up) cannot both score it.
@@ -511,7 +521,7 @@ router.post("/:id/complete", asyncRoute(async (req, res) => {
   await recordLearningActivity(req.user).catch(() => {});
 
   const results = await resultsWithAudioFlag(claimed._id);
-  res.json({ testSession: claimed, results, timedOut });
+  res.json({ testSession: presentSession(claimed), results, timedOut });
 }));
 
 router.get("/:id/result", asyncRoute(async (req, res) => {
@@ -521,7 +531,7 @@ router.get("/:id/result", asyncRoute(async (req, res) => {
     return res.status(409).json({ message: "This test has not been completed yet.", code: "SESSION_NOT_COMPLETED" });
   }
   const results = await resultsWithAudioFlag(session._id);
-  res.json({ testSession: session, results });
+  res.json({ testSession: presentSession(session), results });
 }));
 
 export default router;
