@@ -1344,6 +1344,24 @@ describe("PTE Core mock report", () => {
     expect(within(row).getByText("22.5")).toBeInTheDocument();
   });
 
+  it("offers Review Your Answers for the completed attempt, and only once it is completed", async () => {
+    api.pteCoreMock.start.mockResolvedValue(startedSession());
+    api.pteCoreMock.complete.mockResolvedValue({
+      testSession: { _id: "ts1", status: "COMPLETED", mockNumber: 1, totalQuestions: 4, taskPlan: TASK_PLAN, sectionScores: [] },
+      results: []
+    });
+    renderAt("/mock", studentAuthUser());
+    await clickStartMock();
+    await screen.findByText("Question 1 of 4");
+    // While the test runs there is no way into the review.
+    expect(screen.queryByRole("link", { name: /Review Your Answers/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Finish Test"));
+    await screen.findByRole("dialog");
+    fireEvent.click(screen.getAllByText("Finish Test")[1]);
+    await screen.findByText("Mock Test 1 Complete");
+    expect(screen.getByRole("link", { name: /Review Your Answers/i })).toHaveAttribute("href", "/mock/review/ts1");
+  });
+
   it("shows only scores out of 90 — no raw marks and no second scale", async () => {
     api.pteCoreMock.start.mockResolvedValue(startedSession());
     api.pteCoreMock.complete.mockResolvedValue({

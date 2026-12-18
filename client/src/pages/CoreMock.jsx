@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { NavLink } from "react-router-dom";
-import { AlertCircle, BookOpen, CheckCircle2, Flag, Headphones, Lock, Mic, PenLine, Play, RotateCcw, Share2, Trophy } from "lucide-react";
+import { AlertCircle, BookOpen, CheckCircle2, Flag, Headphones, ListChecks, Lock, Mic, PenLine, Play, RotateCcw, Share2, Trophy } from "lucide-react";
 import { api } from "../api.js";
 import { Badge, Page, Pager } from "../components/common.jsx";
 import { Button, ButtonLink, NavButton } from "../components/Button.jsx";
@@ -218,6 +218,10 @@ function CoreMockResult({ testSession, rows, timedOut, onStartNew, liveRegions, 
           <Metric label="Attempted" value={counts.attempted} hint={`of ${totalQuestions} questions`}/>
           <Metric label="Not attempted" value={counts.notAttempted} hint={counts.notAttempted ? "scored nothing" : "nothing skipped"}/>
         </MetricStrip>
+        {/* Only a completed attempt reaches this page, and the review is addressed by its id. */}
+        {testSession.status === "COMPLETED" && testSession._id && <div className="btn-group" style={{ marginTop: 18 }}>
+          <ButtonLink variant="primary" to={`/mock/review/${testSession._id}`} icon={<ListChecks/>}>Review Your Answers</ButtonLink>
+        </div>}
       </div>
     </section>
 

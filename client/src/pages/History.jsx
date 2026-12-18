@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { useLocation } from "react-router-dom";
 import { Share2 } from "lucide-react";
 import { Badge, ConfirmDialog, Empty, Page, Pager } from "../components/common.jsx";
-import { Button } from "../components/Button.jsx";
+import { Button, ButtonLink } from "../components/Button.jsx";
 import ShareAnswerDialog from "../components/ShareAnswerDialog.jsx";
 import { SpeakingRecordingHistory } from "../practice/MyRecordings.jsx";
 import { useToast } from "../components/toast.jsx";
@@ -244,6 +244,7 @@ export default function History() {
               <th>Writing</th>
               <th>Reading</th>
               <th>Listening</th>
+              <th><span className="sr-only">Answers</span></th>
             </tr>
           </thead>
           <tbody>
@@ -263,6 +264,12 @@ export default function History() {
                     <td key={sec}>{s ? `${s.score}/${s.maxScore}` : "—"}</td>
                   );
                 })}
+                {/* A completed PTE Core attempt's answer review (pages/MockReview.jsx). */}
+                <td>
+                  {m.testType === "pte-core" && m.status === "COMPLETED"
+                    ? <ButtonLink variant="ghost" size="sm" to={`/mock/review/${m._id}`}>Review answers</ButtonLink>
+                    : null}
+                </td>
               </tr>
             ))}
           </tbody>

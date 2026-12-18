@@ -298,6 +298,9 @@ export const api = {
     start: (mockNumber) => request("/pte-core-mock", { method: "POST", body: JSON.stringify({ mockNumber }) }),
     active: () => request("/pte-core-mock/active"),
     complete: (id) => request(`/pte-core-mock/${id}/complete`, { method: "POST" }),
-    result: (id) => request(`/pte-core-mock/${id}/result`)
+    result: (id) => request(`/pte-core-mock/${id}/result`),
+    // A completed attempt's answer review: every issued question, the student's answer, the answer
+    // key and explanation. The server refuses it while the attempt is in progress.
+    review: (id) => request(`/pte-core-mock/${id}/review`)
   }
 };

@@ -18,6 +18,8 @@ import DashboardPage from "./pages/Dashboard.jsx";
 // /mock opens the PTE Core Mock Test. The original mock page (pages/Mock.jsx) is retired: no longer
 // routed, kept only because CoreMock.jsx reuses its timer, question overview and confirm dialog.
 const MockPage = React.lazy(() => import("./pages/CoreMock.jsx"));
+// A completed PTE Core attempt's answer review, addressed by its attempt id so a refresh keeps it.
+const MockReviewPage = React.lazy(() => import("./pages/MockReview.jsx"));
 const HistoryPage = React.lazy(() => import("./pages/History.jsx"));
 const ProgressPage = React.lazy(() => import("./pages/Progress.jsx"));
 const StudyPlanPage = React.lazy(() => import("./pages/StudyPlan.jsx"));
@@ -532,6 +534,7 @@ export default function App() {
       </SectionRoute>
     }/>)}
     <Route path="/mock" element={<MockPage/>}/>
+    <Route path="/mock/review/:attemptId" element={<MockReviewPage/>}/>
     <Route path="/plan" element={<StudyPlanPage user={auth.user}/>}/>
     <Route path="/progress" element={<ProgressPage user={auth.user}/>}/>
     <Route path="/history" element={<HistoryPage/>}/>

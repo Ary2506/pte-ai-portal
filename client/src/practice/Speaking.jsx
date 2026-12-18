@@ -10,7 +10,7 @@ import MyRecordings from "./MyRecordings.jsx";
 import { mediaUrl } from "../mediaUrl.js";
 import { recordedPeakLevel, rmsOf, SILENT_RECORDING_PEAK } from "./voiceActivity.js";
 import {
-  MOCK_SPEAKING_ANSWER_SECONDS, MOCK_SPEAKING_PREP_SECONDS, readQuestionTimer, useMockNext, writeQuestionTimer
+  MOCK_SPEAKING_ANSWER_SECONDS, mockSpeakingTiming, readQuestionTimer, useMockNext, writeQuestionTimer
 } from "./mockTimers.js";
 
 const SPEAKING_DURATION_LIMITS = {
@@ -251,8 +251,15 @@ export default function Speaking({
     : prepTiming
     ? prepTiming.answerSeconds
     : SPEAKING_DURATION_LIMITS[question?.type] || DEFAULT_SPEAKING_DURATION_LIMIT;
-  // "listen" (waiting for the prompt audio), "prep", "record" or "done"; null outside the timed mock.
+  // This task's mock timing (mockTimers.js): Repeat Sentence prepares for 3 seconds BEFORE its audio
+  // and records right after it; every other task prepares for 30 seconds after its audio.
+  const mockTiming = mockSpeakingTiming(question?.type);
+  // "before" (Repeat Sentence's preparation, before its audio), "listen" (waiting for the prompt
+  // audio), "prep", "record" or "done"; null outside the timed mock.
   const [mockPhase, setMockPhase] = useState(() => (mockTimed ? (existingResult ? "done" : null) : null));
+  // The prompt audio element: Repeat Sentence plays it when its preparation ends, and the
+  // microphone never opens while it is playing.
+  const promptAudioRef = useRef(null);
   // Whole seconds left in the current phase.
   const [mockLeft, setMockLeft] = useState(null);
   // This question's time is over and has been dealt with — set once, so it is never done twice.
@@ -487,6 +494,10 @@ export default function Speaking({
             speech.lang = previewLanguage();
             speech.onresult = (event) => {
               if (resettingRef.current || recognition.current !== speech) return;
+              // Repeat Sentence (timed mock): anything heard while the question audio is playing is
+              // the question, not the answer — never taken into the transcript.
+              const prompt = promptAudioRef.current;
+              if (mockTimed && mockTiming.lockPromptAudio && prompt && !prompt.paused && !prompt.ended) return;
               // Rebuilt from the full result list every time rather than appended to: a phrase that
               // turns from interim into final is the same list entry, so it can never appear twice.
               let heard = "";
@@ -669,24 +680,45 @@ export default function Speaking({
     if (!mockTimed || !question?._id || existingResult) return undefined;
     const sessionId = testSessionId;
     const questionId = question._id;
+    const { beforeAudioSeconds, prepSeconds, afterAudioMs, lockPromptAudio } = mockSpeakingTiming(question.type);
+    const first = readQuestionTimer(sessionId, questionId);
     // Without prompt audio, preparation starts the first time the question appears.
-    if (!question.audioUrl && !readQuestionTimer(sessionId, questionId).prepEndsAt) {
-      writeQuestionTimer(sessionId, questionId, { prepEndsAt: Date.now() + MOCK_SPEAKING_PREP_SECONDS * 1000 });
+    if (!question.audioUrl && !first.prepEndsAt) {
+      writeQuestionTimer(sessionId, questionId, { prepEndsAt: Date.now() + (beforeAudioSeconds + prepSeconds) * 1000 });
+    }
+    // Repeat Sentence: its preparation comes BEFORE the audio, counted from the first appearance.
+    if (question.audioUrl && beforeAudioSeconds > 0 && !first.audioStartsAt && !first.prepEndsAt) {
+      writeQuestionTimer(sessionId, questionId, { audioStartsAt: Date.now() + beforeAudioSeconds * 1000 });
     }
     const secondsUntil = (deadline) => Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    const promptPlaying = () => {
+      const prompt = promptAudioRef.current;
+      return Boolean(prompt && !prompt.paused && !prompt.ended);
+    };
     function tick() {
       if (!aliveRef.current || mockFinishedRef.current) return;
-      const stored = readQuestionTimer(sessionId, questionId);
+      let stored = readQuestionTimer(sessionId, questionId);
       const now = Date.now();
+      // Repeat Sentence's preparation, before its audio.
+      if (!stored.prepEndsAt && stored.audioStartsAt && now < stored.audioStartsAt) {
+        setMockPhase("before"); setMockLeft(secondsUntil(stored.audioStartsAt)); return;
+      }
       if (!stored.prepEndsAt) { setMockPhase("listen"); setMockLeft(null); return; }
+      // A preparation deadline stored under a longer rule (an attempt started under an earlier
+      // timing) never runs longer than this task's preparation now.
+      const longest = now + prepSeconds * 1000 + afterAudioMs;
+      if (stored.prepEndsAt > longest) stored = writeQuestionTimer(sessionId, questionId, { prepEndsAt: longest });
       if (now < stored.prepEndsAt) { setMockPhase("prep"); setMockLeft(secondsUntil(stored.prepEndsAt)); return; }
       if (stored.answerEndsAt && now >= stored.answerEndsAt) { setMockLeft(0); finishMockRef.current?.(); return; }
-      setMockPhase("record");
-      setMockLeft(stored.answerEndsAt ? secondsUntil(stored.answerEndsAt) : MOCK_SPEAKING_ANSWER_SECONDS);
       if (!mockRecordRequestedRef.current) {
+        // The microphone never opens while the question audio is still playing (Repeat Sentence):
+        // the recording and the live transcript must hold only the student's own answer.
+        if (lockPromptAudio && promptPlaying()) return;
         mockRecordRequestedRef.current = true;
         startRef.current?.();
       }
+      setMockPhase("record");
+      setMockLeft(stored.answerEndsAt ? secondsUntil(stored.answerEndsAt) : MOCK_SPEAKING_ANSWER_SECONDS);
     }
     tick();
     const id = setInterval(tick, 250);
@@ -694,13 +726,54 @@ export default function Speaking({
     // eslint-disable-next-line react-hooks/exhaustive-deps -- once per question
   }, [mockTimed, question?._id]);
 
-  // The prompt audio finished (or could not play at all): preparation starts now. Only the first
-  // time — replaying the audio later never restarts or extends it.
-  function promptAudioDone() {
+  // The prompt audio finished (or could not play at all): preparation starts now (30 seconds) — or,
+  // for Repeat Sentence, whose preparation came before the audio, recording does, after a short
+  // pause so speakers or headphones have finished playing it. Only the first time — replaying the
+  // audio later never restarts or extends it. Ignored while Repeat Sentence's preparation is still
+  // running, and an error reported while the audio is still actually playing is not its end.
+  function promptAudioDone(event) {
     if (!mockTimed || !question?._id || result) return;
-    if (!readQuestionTimer(testSessionId, question._id).prepEndsAt) {
-      writeQuestionTimer(testSessionId, question._id, { prepEndsAt: Date.now() + MOCK_SPEAKING_PREP_SECONDS * 1000 });
+    const element = event?.currentTarget;
+    if (event?.type === "error" && element && !element.paused && !element.ended) return;
+    const stored = readQuestionTimer(testSessionId, question._id);
+    if (stored.audioStartsAt && Date.now() < stored.audioStartsAt) return;
+    if (!stored.prepEndsAt) {
+      writeQuestionTimer(testSessionId, question._id, {
+        prepEndsAt: Date.now() + mockTiming.prepSeconds * 1000 + mockTiming.afterAudioMs
+      });
     }
+  }
+
+  // Repeat Sentence: its preparation has ended, so the sentence plays now, by itself (autoPlay only
+  // acts while the audio is loading, which is long over). A browser that blocks this leaves the
+  // audio's controls showing, and the sentence's end still starts the recording.
+  const promptPlayedRef = useRef(false);
+  useEffect(() => {
+    if (!mockTimed || mockPhase !== "listen" || mockTiming.beforeAudioSeconds <= 0 || promptPlayedRef.current) return;
+    const element = promptAudioRef.current;
+    if (!element) return;
+    promptPlayedRef.current = true;
+    // The clip failed to load during the preparation (its error was ignored then, as preparation
+    // was still running): there is nothing to play, so the question moves on to recording.
+    if (element.error) { promptAudioDone(); return; }
+    try {
+      const played = element.play?.();
+      if (played && typeof played.catch === "function") {
+        // Blocked by the browser's autoplay rule: the controls are showing, so the student can
+        // start it. Any other failure means it cannot play at all — move on to recording.
+        played.catch((err) => { if (err?.name !== "NotAllowedError") promptAudioDone(); });
+      }
+    } catch { /* the controls are there to start it by hand */ }
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once, when the sentence is due
+  }, [mockTimed, mockPhase, mockTiming.beforeAudioSeconds]);
+
+  // Repeat Sentence: the sentence may only play in its own turn. Started any other time (before
+  // the preparation is over, or once recording is under way) it is stopped at once, so it can never
+  // be captured by the microphone or the live transcript.
+  function promptAudioPlayed(event) {
+    if (!mockTimed || !mockTiming.lockPromptAudio) return;
+    if (mockPhase === "listen") return;
+    try { event?.currentTarget?.pause(); } catch { /* already paused */ }
   }
 
   // The mock's Next button.
@@ -939,11 +1012,13 @@ export default function Speaking({
   const answerRemaining = Math.max(0, limit - seconds);
   const answerLabel = `Answer time ${formatMMSS((recording || blob || result ? answerRemaining : limit) * 1000)}`;
   const durationLabel = mockTimed
-    ? (mockPhase === "listen" ? "Preparation starts after the audio"
-      : mockPhase === "prep" ? `Preparation ${formatMMSS((mockLeft ?? MOCK_SPEAKING_PREP_SECONDS) * 1000)}`
+    ? (mockPhase === "before" ? `Preparation ${formatMMSS((mockLeft ?? mockTiming.beforeAudioSeconds) * 1000)}`
+      : mockPhase === "listen" ? (mockTiming.beforeAudioSeconds > 0 ? "Listen to the audio" : "Preparation starts after the audio")
+      // Repeat Sentence has no preparation after its audio — only the moment before recording opens.
+      : mockPhase === "prep" ? (mockTiming.prepSeconds > 0 || !question?.audioUrl ? `Preparation ${formatMMSS((mockLeft ?? mockTiming.prepSeconds) * 1000)}` : "Recording starts…")
       : mockPhase === "record" ? `Answer time ${formatMMSS((mockLeft ?? MOCK_SPEAKING_ANSWER_SECONDS) * 1000)}`
       : mockPhase === "done" ? (mockEndedEarly && (mockFinishing || busy) ? "Submitting…" : "Time's up")
-      : `Preparation ${formatMMSS(MOCK_SPEAKING_PREP_SECONDS * 1000)}`)
+      : `Preparation ${formatMMSS((mockTiming.beforeAudioSeconds || mockTiming.prepSeconds) * 1000)}`)
     : prepTiming
     ? `Preparation ${formatMMSS((preparing ? prepRemaining : 0) * 1000)}`
     : recording
@@ -958,9 +1033,15 @@ export default function Speaking({
   // adds how recording begins.
   let stateNote = RECORD_STATES[recordState].note;
   if (mockTimed && !result && mockPhase === "listen") {
-    stateNote = `Listen to the question audio. Your ${MOCK_SPEAKING_PREP_SECONDS}-second preparation time starts as soon as it finishes.`;
+    stateNote = mockTiming.beforeAudioSeconds > 0
+      ? `Listen to the sentence. Recording starts automatically as soon as it has finished, and you will then have ${MOCK_SPEAKING_ANSWER_SECONDS} seconds to repeat it.`
+      : `Listen to the question audio. Your ${mockTiming.prepSeconds}-second preparation time starts as soon as it finishes.`;
+  } else if (mockTimed && !result && mockPhase === "before") {
+    stateNote = `Get ready. The sentence plays in ${mockLeft ?? mockTiming.beforeAudioSeconds} second${mockLeft === 1 ? "" : "s"}; recording starts automatically once it has finished, and you will then have ${MOCK_SPEAKING_ANSWER_SECONDS} seconds to repeat it.`;
+  } else if (mockTimed && !result && mockPhase === "prep" && mockTiming.prepSeconds === 0 && question?.audioUrl) {
+    stateNote = "Recording starts now — repeat the sentence.";
   } else if (mockTimed && !result && mockPhase === "prep") {
-    stateNote = `Prepare your answer. Recording starts automatically in ${mockLeft ?? MOCK_SPEAKING_PREP_SECONDS} second${mockLeft === 1 ? "" : "s"}, and you will then have ${MOCK_SPEAKING_ANSWER_SECONDS} seconds to answer.`;
+    stateNote = `Prepare your answer. Recording starts automatically in ${mockLeft ?? mockTiming.prepSeconds} second${mockLeft === 1 ? "" : "s"}, and you will then have ${MOCK_SPEAKING_ANSWER_SECONDS} seconds to answer.`;
   } else if (mockTimed && !result && mockPhase === "record") {
     stateNote = recording
       ? `Answer now. Recording stops and your answer is submitted automatically after ${MOCK_SPEAKING_ANSWER_SECONDS} seconds, or press Next when you have finished.`
@@ -999,7 +1080,7 @@ export default function Speaking({
                 ? "speaking-duration-cap low"
                 : "speaking-duration-cap"
             }
-            role={preparing || (mockTimed && (mockPhase === "prep" || mockPhase === "record")) ? "timer" : undefined}
+            role={preparing || (mockTimed && (mockPhase === "before" || mockPhase === "prep" || mockPhase === "record")) ? "timer" : undefined}
           >
             <Clock3 size={15} /> {durationLabel}
           </span>
@@ -1044,12 +1125,17 @@ export default function Speaking({
         )}
         {question?.audioUrl && (
           <audio
+            ref={promptAudioRef}
             className="audio"
-            controls
+            // Repeat Sentence (timed mock): the controls show only while the sentence is due to
+            // play, so it cannot be started during preparation or replayed into the microphone.
+            controls={!(mockTimed && mockTiming.lockPromptAudio && mockPhase !== "listen")}
             src={mediaUrl(question.audioUrl)}
             // Timed mock: the prompt plays by itself (the controls stay, in case the browser blocks
-            // autoplay), and its end — or a failure to play at all — starts preparation.
-            autoPlay={mockTimed && mockPhase === "listen"}
+            // autoplay), and its end — or a failure to play at all — starts preparation. Repeat
+            // Sentence's is started by the effect above, once its preparation is over.
+            autoPlay={mockTimed && mockPhase === "listen" && mockTiming.beforeAudioSeconds <= 0}
+            onPlay={mockTimed ? promptAudioPlayed : undefined}
             onEnded={mockTimed ? promptAudioDone : autoFlow || recordAfterAudio ? promptAudioEnded : undefined}
             onError={mockTimed ? promptAudioDone : undefined}
           />

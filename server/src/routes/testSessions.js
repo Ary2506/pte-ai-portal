@@ -10,6 +10,7 @@ import { QUESTION_TYPES } from "../questionTypes.js";
 import { TRANSCRIPT_IS_ANSWER } from "../transcriptPolicy.js";
 import { config } from "../config.js";
 import { recordLearningActivity } from "../utils/streak.js";
+import { rowsForAttempt } from "../mockReview.js";
 
 const router = express.Router();
 router.use(requireAuth, requireActiveSubscription);
@@ -208,7 +209,8 @@ router.get("/active", asyncRoute(async (req, res) => {
   const byId = new Map(docs.map(d => [String(d._id), d]));
   const questions = session.questionIds.map(id => byId.get(String(id))).filter(Boolean);
 
-  const submissions = await loadSessionResults(session._id);
+  // A PTE Core attempt in progress gets its own answers only — no marking or answer key (mockReview.js).
+  const submissions = rowsForAttempt(session, await loadSessionResults(session._id));
   res.json({ testSession: session, questions, submissions });
 }));
 
@@ -256,7 +258,7 @@ router.get("/:id/details", asyncRoute(async (req, res) => {
     return res.status(404).json({ message: "Test session not found", code: "NOT_FOUND" });
   }
   await expireIfNeeded(session, { persist: !req.studentView });
-  const results = await loadSessionResults(session._id);
+  const results = rowsForAttempt(session, await loadSessionResults(session._id));
   res.json({ testSession: session, results });
 }));
 
