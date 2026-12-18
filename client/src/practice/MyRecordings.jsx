@@ -53,7 +53,7 @@ function claimPlayback(element) {
  * requested: no signed URL, no audio. Play fetches the owner-checked URL, swaps in the full player
  * and starts it. A lapsed URL is fetched again once.
  */
-function OwnRecording({ submissionId, durationSeconds, label }) {
+export function OwnRecording({ submissionId, durationSeconds, label }) {
   const [state, setState] = useState("idle"); // idle | loading | ready | error
   const [src, setSrc] = useState(null);
   const [error, setError] = useState(null);

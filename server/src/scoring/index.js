@@ -24,6 +24,27 @@ const OBJECTIVE_SCORERS = {
   "fib-dropdown": scoreDropdownBlanks
 };
 
+/**
+ * An objective question's answer key, in exactly the form its own scorer reports it after a
+ * submission (correctAnswerText, plus correctIndexes / corrections where the type has them) — for
+ * reviewing a COMPLETED mock, including questions that were never answered. Produced by running the
+ * question's existing scorer on its own key, which every scorer accepts as a valid answer, so no
+ * type-specific formatting is re-implemented here. Pure: no database, no AI, nothing stored.
+ * Null when the question is not objective, has no scorer, or has no usable key.
+ */
+export function objectiveAnswerKey(question) {
+  if (!question || question.evaluationType !== "objective") return null;
+  const scorer = OBJECTIVE_SCORERS[question.type];
+  if (!scorer || question.answer === undefined || question.answer === null) return null;
+  const result = scorer(question, question.answer);
+  if (result.invalid) return null;
+  return {
+    correctAnswerText: result.correctAnswerText ?? null,
+    correctIndexes: result.correctIndexes ?? null,
+    corrections: result.corrections ?? null
+  };
+}
+
 function subjectiveFeedback(result, extra = {}) {
   return {
     strengths: result.strengths,

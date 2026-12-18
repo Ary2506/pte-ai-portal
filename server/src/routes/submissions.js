@@ -11,6 +11,7 @@ import TestSession from "../models/TestSession.js";
 import ShareLink from "../models/ShareLink.js";
 import { requireAuth, requireActiveSubscription, sectionDenial } from "../middleware/auth.js";
 import { expireIfNeeded } from "./testSessions.js";
+import { isLivePteCoreAttempt, withoutMarking } from "../mockReview.js";
 import { evaluateAnswer } from "../scoring/index.js";
 import { evaluateSubjective } from "../services/ai/index.js";
 import { asyncRoute } from "../utils/asyncRoute.js";
@@ -453,7 +454,9 @@ router.post("/", requireAuth, requireActiveSubscription, submissionLimiter, uplo
     // otherwise-successful submission into a 500.
     await recordLearningActivity(req.user).catch(() => {});
 
-    res.status(201).json({ submission });
+    // During a PTE Core mock the answer is stored and scored as always, but its score, feedback and
+    // answer key stay on the server until the attempt is completed (mockReview.js).
+    res.status(201).json({ submission: isLivePteCoreAttempt(testSession) ? withoutMarking(submission) : submission });
   } catch (e) {
     // This route catches its own errors (rather than using asyncRoute) so it can clean up an
     // uploaded file on failure — but that means these never reached app.js's global handlers.
@@ -502,6 +505,13 @@ router.post("/:id/retry-evaluation", requireAuth, requireActiveSubscription, ret
     if (denied) return res.status(403).json(denied);
   }
 
+  // An answer in a PTE Core mock still being taken: retried as usual, but returned without its
+  // marking until the attempt is completed (mockReview.js).
+  const liveAttempt = submission.testSession
+    ? isLivePteCoreAttempt(await TestSession.findById(submission.testSession).select("testType status").lean())
+    : false;
+  const shown = () => (liveAttempt ? withoutMarking(submission) : submission);
+
   const question = submission.question ? await Question.findById(submission.question) : null;
   let text = submission.transcript || (typeof submission.answer === "string" ? submission.answer : "");
   // Same expected-answer pass-through as the initial evaluation (scoring/index.js) — a retry
@@ -522,7 +532,7 @@ router.post("/:id/retry-evaluation", requireAuth, requireActiveSubscription, ret
       submission.evaluationStatus = failed.evaluationStatus;
       submission.feedback = failed.feedback;
       await submission.save();
-      return res.json({ submission });
+      return res.json({ submission: shown() });
     }
   }
 
@@ -540,7 +550,7 @@ router.post("/:id/retry-evaluation", requireAuth, requireActiveSubscription, ret
     submission.scoringMethod = evaluation.scoringMethod || null;
     submission.feedback = evaluation.feedback;
     await submission.save();
-    return res.json({ submission });
+    return res.json({ submission: shown() });
   }
 
   const result = await evaluateSubjective({
@@ -564,7 +574,7 @@ router.post("/:id/retry-evaluation", requireAuth, requireActiveSubscription, ret
   };
   await submission.save();
 
-  res.json({ submission });
+  res.json({ submission: shown() });
 }));
 
 // Past the retention period the file has been (or is about to be) deleted from storage, so there is

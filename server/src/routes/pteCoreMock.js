@@ -13,6 +13,7 @@ import { recordLearningActivity } from "../utils/streak.js";
 // No overall time limit: an attempt has no expiresAt and never expires (see expireIfNeeded in
 // testSessions.js). Timing is per question, on the client (client/src/practice/mockTimers.js).
 import { loadSessionResults, markForSubmission } from "./testSessions.js";
+import { buildMockReview, rowsForAttempt } from "../mockReview.js";
 import {
   PTE_CORE_MOCK_COUNT, PTE_CORE_MOCK_PLAN, PTE_CORE_MOCK_PLAN_SIGNATURE, PTE_CORE_MOCK_SECTION_ORDER, questionsPerTask,
   inSectionOrder, planInSectionOrder, withCurrentLabels, withAttemptLimits, questionsPerAttempt
@@ -470,7 +471,8 @@ router.get("/active", asyncRoute(async (req, res) => {
   if (session.status !== "IN_PROGRESS") return res.json({ testSession: null });
 
   const questions = await issuedQuestions(session.questionIds);
-  const submissions = await loadSessionResults(session._id);
+  // In progress: the student's own answers only — no score, feedback or answer key (mockReview.js).
+  const submissions = rowsForAttempt(session, await loadSessionResults(session._id));
   res.json({ testSession: presentSession(session), questions, submissions });
 }));
 
@@ -532,6 +534,24 @@ router.get("/:id/result", asyncRoute(async (req, res) => {
   }
   const results = await resultsWithAudioFlag(session._id);
   res.json({ testSession: presentSession(session), results });
+}));
+
+// Answer review of a COMPLETED attempt: every question it issued, in order, with the student's
+// submission (if any), the question's own answer key and explanation, and any reference answer the
+// question stores. Refused while the attempt is in progress, so no answer key can reach the browser
+// before the test is finished. Read-only: nothing is evaluated, scored or stored here. Questions
+// deactivated since are still shown (they were part of this attempt); nothing is reactivated.
+router.get("/:id/review", asyncRoute(async (req, res) => {
+  const session = await ownedPteCoreSession(req, res);
+  if (!session) return;
+  if (session.status !== "COMPLETED") {
+    return res.status(409).json({ message: "Answers can be reviewed once the test has been completed.", code: "SESSION_NOT_COMPLETED" });
+  }
+  const [questions, rows] = await Promise.all([
+    Question.find({ _id: { $in: session.questionIds } }).lean(),
+    resultsWithAudioFlag(session._id)
+  ]);
+  res.json({ testSession: presentSession(session), items: buildMockReview(session, questions, rows) });
 }));
 
 export default router;
